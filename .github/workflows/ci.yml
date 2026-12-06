@@ -1,0 +1,301 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: reviewdog/action-actionlint/dockerless@v1.85.1
+        with:
+          reporter: github-annotations
+          filter_mode: nofilter
+          fail_level: any
+
+  clippy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        with:
+          components: clippy
+      - run: cargo clippy --locked -- -D warnings
+
+  fmt:
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  complexity:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Check Rust cyclomatic complexity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CCCC_VERSION: v1.10.2
+        run: |
+          archive="cccc-${CCCC_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          gh release download "$CCCC_VERSION" --repo moznion/cccc --pattern "$archive" --dir "$RUNNER_TEMP"
+          gh release verify-asset "$CCCC_VERSION" "$RUNNER_TEMP/$archive" --repo moznion/cccc
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/cccc" src tests examples build.rs --lang rust --max-cyclomatic 15 --format simple --violations
+
+  test:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    services:
+      mysql:
+        image: mysql:9.7
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: rewindly_test
+          MYSQL_USER: rewindly
+          MYSQL_PASSWORD: rewindly
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: rewindly_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_LLVM_COV_VERSION: v0.9.4
+        run: |
+          archive="cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz"
+          gh release download "$CARGO_LLVM_COV_VERSION" --repo taiki-e/cargo-llvm-cov --pattern "$archive" --dir "$RUNNER_TEMP"
+          gh release verify-asset "$CARGO_LLVM_COV_VERSION" "$RUNNER_TEMP/$archive" --repo taiki-e/cargo-llvm-cov
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" cargo-llvm-cov
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Cache build artifacts
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            target/
+          key: ${{ runner.os }}-build-${{ hashFiles('**/Cargo.lock', 'src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-build-
+
+      - name: Build
+        run: cargo build --locked --verbose
+
+      - name: Build tests
+        run: cargo test --locked --no-run --verbose
+
+      - name: Create PostgreSQL test user
+        run: |
+          PGPASSWORD=postgres psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d rewindly_test <<'SQL'
+          CREATE USER rewindly WITH PASSWORD 'rewindly';
+          GRANT CONNECT, CREATE ON DATABASE rewindly_test TO rewindly;
+          GRANT USAGE, CREATE ON SCHEMA public TO rewindly;
+          SQL
+
+      - name: Run unit and integration tests with coverage
+        env:
+          REWINDLY_TEST_MYSQL: 1
+          REWINDLY_TEST_POSTGRES: 1
+          REWINDLY_TEST_POSTGRES_ADMIN_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rewindly_test"
+        run: |
+          cargo llvm-cov --locked --lib \
+            --test sqlite_integration --test mysql_integration --test postgres_integration \
+            --lcov --output-path lcov.info -- --test-threads=1
+
+      - name: Report coverage
+        uses: k1LoW/octocov-action@v1.5.2
+        with:
+          version: v0.83.5
+
+  test-sqlite:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - name: Run SQLite integration tests
+        run: cargo test --locked --test sqlite_integration
+
+  test-mysql:
+    needs: test
+    runs-on: ubuntu-24.04
+
+    strategy:
+      matrix:
+        mysql: ["8.0", "8.4", "9.7"]
+
+    services:
+      mysql:
+        image: mysql:${{ matrix.mysql }}
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: rewindly_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+
+      - name: Restore build artifacts
+        id: cache-restore
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            target/
+          key: ${{ runner.os }}-build-${{ hashFiles('**/Cargo.lock', 'src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-build-
+
+      - name: Build (if cache miss)
+        if: steps.cache-restore.outputs.cache-hit != 'true'
+        run: cargo build --locked
+
+      - name: Create non-root user for tests
+        run: |
+          mysql -h 127.0.0.1 -u root -proot <<'SQL'
+          CREATE USER 'rewindly'@'%' IDENTIFIED BY 'rewindly';
+          GRANT ALL PRIVILEGES ON rewindly_test.* TO 'rewindly'@'%';
+          FLUSH PRIVILEGES;
+          SQL
+
+      - name: Run integration tests (MySQL ${{ matrix.mysql }})
+        run: cargo test --locked --test mysql_integration --verbose -- --test-threads=1
+        env:
+          REWINDLY_TEST_MYSQL: 1
+          REWINDLY_TEST_MYSQL_HOST: 127.0.0.1
+          REWINDLY_TEST_MYSQL_PORT: 3306
+          REWINDLY_TEST_MYSQL_USER: rewindly
+          REWINDLY_TEST_MYSQL_PASSWORD: rewindly
+
+      - name: Install runn
+        uses: k1LoW/gh-setup@v1.12.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repo: k1LoW/runn
+
+      - name: Run API tests (runn)
+        run: |
+          ./target/debug/rewindlyd --db-type mysql &
+          until curl -s http://localhost:13000/healthz > /dev/null 2>&1; do sleep 0.1; done
+          runn run runbooks/common/*.yml runbooks/mysql/*.yml --verbose
+
+  test-postgres:
+    needs: test
+    runs-on: ubuntu-24.04
+
+    strategy:
+      matrix:
+        postgres: ["14", "16", "18"]
+
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: rewindly_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+
+      - name: Restore build artifacts
+        id: cache-restore
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            target/
+          key: ${{ runner.os }}-build-${{ hashFiles('**/Cargo.lock', 'src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-build-
+
+      - name: Build (if cache miss)
+        if: steps.cache-restore.outputs.cache-hit != 'true'
+        run: cargo build --locked
+
+      - name: Create non-superuser for tests
+        run: |
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d rewindly_test <<'SQL'
+          CREATE USER rewindly WITH PASSWORD 'rewindly';
+          GRANT CONNECT ON DATABASE rewindly_test TO rewindly;
+          GRANT CREATE ON DATABASE rewindly_test TO rewindly;
+          GRANT USAGE, CREATE ON SCHEMA public TO rewindly;
+          SQL
+
+      - name: Run integration tests (PostgreSQL ${{ matrix.postgres }})
+        run: cargo test --locked --test postgres_integration --verbose -- --test-threads=1
+        env:
+          REWINDLY_TEST_POSTGRES: 1
+          REWINDLY_TEST_POSTGRES_HOST: 127.0.0.1
+          REWINDLY_TEST_POSTGRES_PORT: 5432
+          REWINDLY_TEST_POSTGRES_USER: rewindly
+          REWINDLY_TEST_POSTGRES_PASSWORD: rewindly
+          REWINDLY_TEST_POSTGRES_ADMIN_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rewindly_test"
+
+      - name: Install runn
+        uses: k1LoW/gh-setup@v1.12.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repo: k1LoW/runn
+
+      - name: Run API tests (runn)
+        run: |
+          ./target/debug/rewindlyd --db-type postgres &
+          until curl -s http://localhost:13000/healthz > /dev/null 2>&1; do sleep 0.1; done
+          runn run runbooks/common/*.yml runbooks/postgres/*.yml --verbose

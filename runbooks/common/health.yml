@@ -1,0 +1,10 @@
+desc: Health check
+runners:
+  req: http://localhost:13000
+steps:
+  - desc: Health endpoint returns ok
+    req:
+      /healthz:
+        get: {}
+    test: |
+      current.res.status == 200

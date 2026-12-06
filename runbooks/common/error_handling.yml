@@ -1,0 +1,83 @@
+desc: API error handling
+runners:
+  req: http://localhost:13000
+vars:
+  test_port: 13003
+steps:
+  - desc: Get non-existent session returns 404
+    req:
+      /sessions/19999:
+        get: {}
+    test: |
+      current.res.status == 404
+
+  - desc: Delete non-existent session returns 404
+    req:
+      /sessions/19999:
+        delete: {}
+    test: |
+      current.res.status == 404
+
+  - desc: Start test on non-existent session returns 404
+    req:
+      /sessions/19999/test:
+        post:
+          body:
+            application/json:
+              name: "test1"
+    test: |
+      current.res.status == 404
+
+  - desc: End test on non-existent session returns 404
+    req:
+      /sessions/19999/test:
+        delete: {}
+    test: |
+      current.res.status == 404
+
+  - desc: Setup non-existent session returns 404
+    req:
+      /sessions/19999/setup:
+        post:
+          body:
+            application/json: {}
+    test: |
+      current.res.status == 404
+
+  # Test start_test without connection (requires setup first)
+  - desc: Create session for state tests
+    req:
+      /sessions:
+        post:
+          body:
+            application/json:
+              port: "{{ vars.test_port }}"
+              upstream: "127.0.0.1:5432"
+    test: |
+      current.res.status == 201
+
+  - desc: Setup session
+    req:
+      /sessions/{{ vars.test_port }}/setup:
+        post:
+          body:
+            application/json: {}
+    test: |
+      current.res.status == 204
+
+  - desc: Start test without connection returns 412
+    req:
+      /sessions/{{ vars.test_port }}/test:
+        post:
+          body:
+            application/json:
+              name: "test1"
+    test: |
+      current.res.status == 412
+
+  - desc: Cleanup - delete session
+    req:
+      /sessions/{{ vars.test_port }}:
+        delete: {}
+    test: |
+      current.res.status == 204

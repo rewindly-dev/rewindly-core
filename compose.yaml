@@ -1,0 +1,56 @@
+services:
+  mysql97:
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: rewindly_test
+      MYSQL_USER: rewindly
+      MYSQL_PASSWORD: rewindly
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    image: mysql:9.7
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql97_data:/var/lib/mysql
+
+  mysql84:
+    command: --mysql-native-password=ON
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: rewindly_test
+      MYSQL_USER: rewindly
+      MYSQL_PASSWORD: rewindly
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    image: mysql:8.4
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql84_data:/var/lib/mysql
+
+  postgres:
+    image: postgres:16
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: rewindly_test
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mysql84_data:
+  mysql97_data:
+  postgres_data:
