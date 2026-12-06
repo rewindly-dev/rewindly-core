@@ -1,0 +1,74 @@
+//! Setup handler: cache PKs for seed data preservation
+
+use axum::{body::Bytes, extract::Path, extract::State, http::StatusCode};
+use serde::Deserialize;
+use std::{collections::HashMap, sync::Arc};
+use tracing::info;
+
+use crate::api::{ApiError, AppState};
+use crate::pk_cache::ExceptTableConfig;
+use crate::session::SessionState;
+
+pub(crate) const SETUP_HEADER: &str = "rewindly-setup-except-tables";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupRequest {
+    #[serde(default)]
+    except_tables: HashMap<String, ExceptTableConfig>,
+}
+
+/// POST /sessions/{port}/setup - Complete setup and cache PKs
+pub async fn setup_session(
+    State(state): State<Arc<AppState>>,
+    Path(port): Path<u16>,
+    body: Bytes,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    let key = port.to_string();
+    let overrides = if body.is_empty() {
+        HashMap::new()
+    } else {
+        let request: SetupRequest = serde_json::from_slice(&body)
+            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+        super::session::normalize_except_tables(&state, Some(request.except_tables))
+    };
+
+    let (revision, url, search_path, mut exceptions) = state
+        .sessions
+        .read_session(&key, |session| {
+            if session.state == SessionState::Testing || !session.touched_tables.is_empty() {
+                return Err(ApiError::conflict(
+                    "Cannot capture a baseline during a test or pending cleanup",
+                ));
+            }
+            Ok((
+                session.setup_revision(),
+                state.db_type.connection_url(
+                    &session.user,
+                    &session.password,
+                    &session.upstream,
+                    &session.database,
+                ),
+                session.search_path.clone(),
+                session.except_tables.clone(),
+            ))
+        })
+        .ok_or_else(|| ApiError::not_found(format!("Session not found: {key}")))??;
+    exceptions.extend(overrides);
+    let tables = exceptions
+        .iter()
+        .filter(|(_, config)| config.cached)
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    let cache = state
+        .executor
+        .cache_tables_baseline(&url, &tables, search_path.as_deref())
+        .await
+        .map_err(|error| ApiError::internal(format!("Failed to cache table baselines: {error}")))?;
+
+    state
+        .sessions
+        .commit_setup(&key, revision, exceptions, cache)?;
+    info!("Setup completed for {}", key);
+    Ok((StatusCode::NO_CONTENT, [(SETUP_HEADER, "1")]))
+}

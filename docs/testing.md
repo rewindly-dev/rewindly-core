@@ -1,0 +1,173 @@
+# Testing strategy
+
+Rewindly uses several test layers. A failure discovered in an application
+acceptance suite must be reduced into the lowest layer that owns the behavior.
+The application suite remains a final compatibility and performance check; it
+must not be the only place where a Rewindly correctness contract is verified.
+
+## Ownership
+
+### Core
+
+Core owns behavior that is independent of a language runtime or framework:
+
+- MySQL and PostgreSQL protocol framing;
+- direct and prepared write detection;
+- commit and rollback observation;
+- multiple connections sharing one session lifecycle;
+- session state and atomic end metadata;
+- ordinary and cached-primary-key cleanup;
+- primary-key types and search-path resolution;
+- foreign-key, trigger, cascade, and dropped-table behavior;
+- SQLite file snapshots, full-database restoration, and cleanup retry semantics.
+
+These contracts belong in Rust unit or database integration tests.
+
+CI checks cyclomatic complexity for Rust functions in `src`, `tests`,
+`examples`, and `build.rs`. To run the same check locally:
+
+```sh
+cccc src tests examples build.rs --lang rust --max-cyclomatic 15 --format simple --violations
+```
+
+### Language client
+
+A language client owns the control-plane representation and driver-facing
+configuration for that language:
+
+- request methods, paths, payloads, and response decoding;
+- daemon process lifecycle;
+- persistent HTTP connection behavior;
+- database-driver connection strings or options;
+- forwarding atomic end metadata to an optional restoration callback;
+- SQLite disconnect/reconnect hooks around snapshot and restoration operations.
+
+Language client integration tests should use an ordinary driver pool and must
+not require a framework or ORM.
+
+### Framework and data adapters
+
+Framework adapters own behavior that cannot be expressed by core:
+
+- exact setup and teardown hook placement;
+- fixture or seed discovery and preload behavior;
+- typed full-row baseline snapshots;
+- baseline UPDATE and DELETE restoration;
+- framework-specific worker and connection-pool integration;
+- ORM metadata, quoting, serialization, and dependency ordering.
+
+Each adapter should have a small self-contained acceptance schema. The schema
+must exercise the shared restoration scenarios below without importing an
+application's models or fixtures.
+
+### Application acceptance
+
+An application suite verifies realistic query diversity, long-suite leakage,
+large dependency graphs, process scaling, and performance. Application tests
+are not copied into Rewindly. When they expose a product defect, retain only a
+minimal reproduction in the owning layer.
+
+## Shared restoration scenarios
+
+Every integration that promises mutable baseline restoration should cover the
+same observable scenarios, even though implementation code is not shared:
+
+1. A row inserted and committed during a test is absent afterward.
+2. A row inserted and rolled back does not leak and does not break cleanup.
+3. A baseline row updated during a test has its original values afterward.
+4. A baseline row deleted during a test exists with its original values
+   afterward.
+5. Writes from multiple connections in one test share the same lifecycle.
+6. Dependent rows are restored in a valid order, with a safe cycle fallback.
+7. Setup and teardown callbacks that write to the database are inside the test
+   boundary.
+8. Two process workers use independent databases, sessions, and proxy ports.
+9. The database state after the suite matches its captured baseline.
+
+Core verifies observation, cleanup, and the restoration metadata for these
+scenarios. A data adapter verifies the full-row restoration step. This split
+keeps ORM and fixture knowledge out of the daemon while preventing an
+application suite from becoming the sole correctness oracle.
+
+For SQLite, the core snapshot backend owns full-row and schema restoration as
+well. The `test-sqlite` CI job runs `cargo test --locked --test sqlite_integration`
+with real temporary SQLite files and no external database service. Ruby's
+optional SQLite integration suite exercises the same daemon through the sqlite3
+driver and lifecycle hooks.
+
+## Coverage
+
+The CI `test` job combines library tests and all three Rust integration
+suites in one LCOV report for Octocov. It uses MySQL 9.7 and PostgreSQL 18.
+The separate database matrices check compatibility across versions.
+
+To reproduce the report, use **disposable** databases. The tests drop and
+recreate tables. Follow the `test` job in `.github/workflows/ci.yml` for
+service ports, databases and user grants. Both SQL suites require their
+enable flags or they return early. Run them serially because tests reuse
+database objects and proxy ports.
+
+```sh
+cargo build --locked
+REWINDLY_TEST_MYSQL=1 REWINDLY_TEST_POSTGRES=1 \
+REWINDLY_TEST_POSTGRES_ADMIN_URL=postgresql://postgres:postgres@127.0.0.1:5432/rewindly_test \
+  cargo llvm-cov --locked --lib \
+    --test sqlite_integration --test mysql_integration --test postgres_integration \
+    --lcov --output-path lcov.info -- --test-threads=1
+```
+
+## Promotion rule
+
+Classify every application-discovered failure before adding a regression test:
+
+| Failure source | Regression test location |
+|---|---|
+| SQL parsing, wire state, cleanup SQL | core |
+| HTTP or driver representation | language client |
+| Test hooks, fixtures, ORM serialization | framework/data adapter |
+| Application business behavior | application |
+| Throughput or scaling only | benchmark/acceptance artifact |
+
+The regression should use synthetic table and column names unless the original
+identifier shape itself caused the defect.
+
+## Linux release builds
+
+The release workflow builds each GNU target on its native Ubuntu runner.
+To reproduce the build on Linux with a matching Rust host toolchain, run
+the following from the crate root.
+
+```sh
+target="$(rustc -vV | sed -n 's/^host: //p')"
+RUSTFLAGS="-C target-feature=+crt-static" ZLIB_STATIC=1 \
+  cargo build --locked --release --target "$target" --bin rewindlyd
+binary="target/$target/release/rewindlyd"
+readelf -W -l -d "$binary"
+"$binary" --version
+```
+
+The explicit target keeps host build scripts and procedural macros separate
+from the static target. Before upload, the workflow checks for an ELF
+interpreter or shared library dependencies and runs the binary. Ordinary
+development builds keep the toolchain defaults.
+
+The linker can warn about `getaddrinfo` even when the executable has no
+dynamic dependencies. Modern glibc includes the
+[files and DNS services](https://sourceware.org/glibc/manual/2.43/html_node/Dynamic-Linker-Hardening.html).
+External Name Service Switch (NSS) modules can still require compatible
+shared libraries at runtime. For hosts that rely on those modules, use a
+resolvable DNS name, a suitable IP address, or a dynamically linked build
+on the target system.
+
+To check name resolution, run the binary in a minimal container with the
+normal device files and resolver configuration. Set the session upstream
+to a database service name, configure a seeded table with `cached: true`
+and call setup. Check the baseline row count in the daemon log. Repeat
+with a separate alias defined only in `/etc/hosts`. A health check alone
+does not exercise the database resolver.
+
+## Benchmarks
+
+The [MySQL](mysql-benchmark.md) and [PostgreSQL](postgres-benchmark.md)
+drivers run the [same synthetic tests](sql-benchmarks.md) through the public
+HTTP and SQL interfaces. No application checkout or fixture dump is required.

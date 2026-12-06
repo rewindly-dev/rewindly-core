@@ -1,0 +1,34 @@
+desc: Port conflict handling
+runners:
+  req: http://localhost:13000
+vars:
+  proxy_port: 13002
+steps:
+  - desc: Create first session
+    req:
+      /sessions:
+        post:
+          body:
+            application/json:
+              port: "{{ vars.proxy_port }}"
+              upstream: "localhost:5432"
+    test: |
+      current.res.status == 201
+
+  - desc: Create second session on same port returns 409
+    req:
+      /sessions:
+        post:
+          body:
+            application/json:
+              port: "{{ vars.proxy_port }}"
+              upstream: "localhost:5432"
+    test: |
+      current.res.status == 409
+
+  - desc: Cleanup - delete session
+    req:
+      /sessions/{{ vars.proxy_port }}:
+        delete: {}
+    test: |
+      current.res.status == 204

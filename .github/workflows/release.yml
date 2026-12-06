@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  GIT_REVISION: ${{ github.sha }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            asset_name: rewindlyd-linux-x86_64
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            asset_name: rewindlyd-linux-aarch64
+            runner: ubuntu-24.04-arm
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+
+      - name: Build with static glibc and zlib
+        env:
+          # Keep static glibc linker warnings visible without failing the release.
+          CARGO_BUILD_WARNINGS: "warn"
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          ZLIB_STATIC: "1"
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin rewindlyd
+
+      - name: Verify static linking and startup
+        shell: bash
+        run: |
+          mv target/${{ matrix.target }}/release/rewindlyd ${{ matrix.asset_name }}
+          elf=$(readelf -W -l -d ${{ matrix.asset_name }})
+          if grep -E 'INTERP|\(NEEDED\)' <<< "$elf"; then
+            echo "::error::Release binary requires a dynamic loader or shared library"
+            exit 1
+          fi
+          ./${{ matrix.asset_name }} --version
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload ${{ github.event.release.tag_name }} ${{ matrix.asset_name }}

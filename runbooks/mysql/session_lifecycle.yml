@@ -1,0 +1,57 @@
+desc: Session lifecycle test (MySQL)
+runners:
+  req: http://localhost:13000
+vars:
+  proxy_port: 13001
+  upstream: "127.0.0.1:3306"
+  database: "rewindly_test"
+  user: "rewindly"
+  password: "rewindly"
+steps:
+  - desc: Create session
+    req:
+      /sessions:
+        post:
+          body:
+            application/json:
+              port: "{{ vars.proxy_port }}"
+              upstream: "{{ vars.upstream }}"
+              database: "{{ vars.database }}"
+              user: "{{ vars.user }}"
+              password: "{{ vars.password }}"
+    test: |
+      current.res.status == 201
+      && current.res.body.port == vars.proxy_port
+      && current.res.body.state == "pending"
+
+  - desc: Get session status (pending)
+    req:
+      /sessions/{{ vars.proxy_port }}:
+        get: {}
+    test: |
+      current.res.status == 200
+      && current.res.body.port == vars.proxy_port
+      && current.res.body.state == "pending"
+
+  - desc: Setup session
+    req:
+      /sessions/{{ vars.proxy_port }}/setup:
+        post:
+          body:
+            application/json: {}
+    test: |
+      current.res.status == 204
+
+  - desc: Delete session
+    req:
+      /sessions/{{ vars.proxy_port }}:
+        delete: {}
+    test: |
+      current.res.status == 204
+
+  - desc: Get deleted session returns 404
+    req:
+      /sessions/{{ vars.proxy_port }}:
+        get: {}
+    test: |
+      current.res.status == 404
