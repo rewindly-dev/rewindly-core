@@ -1,11 +1,56 @@
 # Changelog
 
-## 0.1.1 (Unreleased)
+## 0.1.1 (2026-12-26)
 
 ### Added
 
 - Check the database engine before reusing a daemon. [`GET /healthz`](docs/http-api.md#health-check)
   now returns `mysql`, `postgres`, or `sqlite` in the `rewindly-db-type` response header.
+
+### Changed
+
+- Linux release builds now target glibc 2.17 on x86_64 and ARM64. Published
+  0.1.0 binaries require glibc 2.34 or later.
+- MySQL and PostgreSQL now reject `setup` with HTTP 400 if any table marked
+  `cached: true` lacks a usable primary key. Previously, setup could succeed
+  and cleanup could fail at test end. The response lists the affected tables.
+  Fix the schema or configuration and retry. A failed setup preserves the
+  previous configuration and baseline.
+- The MySQL tracking proxy now clears the TLS capability flag so clients
+  using `PREFERRED` can connect over plaintext. Use a trusted test network.
+  An uncached `caching_sha2_password` login may require the server's RSA
+  public key. [Passthrough mode](README.md#limitations) preserves TLS negotiation.
+
+### Fixed
+
+#### MySQL and PostgreSQL
+
+- Apply the same `except_tables` policy to qualified and unqualified names
+  that resolve to the same table. This prevents seed deletion and keeps
+  the configured name in `restore_tables`.
+- Handle passwords containing URL delimiters such as `@`, `/` and `#`
+  during setup and cleanup.
+
+#### MySQL
+
+- Fix a crash during setup for cached tables with `BINARY` primary keys.
+- Fix HTTP 500 errors at `test/end` that left test rows in cached tables
+  with `DATE`, `DATETIME`, `DECIMAL`, `ENUM`, `TIMESTAMP` or `TINYINT`
+  primary keys, or with long `VARCHAR` key values.
+- Handle prefix primary keys during setup and cleanup, including binary
+  values and composite keys with multiple prefixes.
+- Track inserts containing backslash escapes or `#` comments, `INSERT ... SET`
+  and writes executed through `PREPARE ... FROM 'literal SQL'` and `EXECUTE`,
+  including both commands in one message.
+
+#### PostgreSQL
+
+- Fix HTTP 500 errors at `test/end` that left test rows in cached tables
+  with `bit(n)`, `bytea`, `date`, enum, `numeric` or `timestamptz` primary keys.
+- Track `COPY FROM STDIN`, `MERGE` and every target of a multi-table `TRUNCATE`.
+- Track SQL `EXECUTE` for statements prepared by SQL or the driver. Keep
+  statement names in sync with the server across failed `PREPARE` and
+  `DEALLOCATE` commands, pipelined errors and `COPY FROM STDIN`.
 
 ## 0.1.0
 
