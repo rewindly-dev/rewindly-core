@@ -18,9 +18,13 @@ that cover the affected components.
 
 ## Coding style
 
+- Keep related lines together. Use a single blank line between logical
+  groups where it improves readability.
 - Prefer the Composed Method pattern. Keep each function or method at one
   level of abstraction so the caller reads as a sequence of steps. Extract
   details into clearly named helpers when doing so makes the flow easier to follow.
+- Use alphabetical order by default in code and documentation unless
+  dependencies require a specific order.
 
 ## Verification
 
