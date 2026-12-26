@@ -249,3 +249,40 @@ async fn qualified_cached_table_matches_proxy_writes() -> anyhow::Result<()> {
     direct.query_drop("DROP TABLE qualified_items").await?;
     Ok(())
 }
+
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
+#[tokio::test]
+async fn mysql_insert_forms_are_cleaned_independently() -> anyhow::Result<()> {
+    require_database();
+    let (mut direct, _, _) =
+        fixture("DROP TABLE IF EXISTS dialect_items; CREATE TABLE dialect_items (v VARCHAR(20))")
+            .await?;
+    let server = TestServer::start(14734).await;
+    let port = 14735;
+    server.create_session(port, mysql_port()).await.unwrap();
+    let mut proxy = Conn::new(Opts::from_url(&connection_url("127.0.0.1", port))?).await?;
+    proxy
+        .query_drop("PREPARE ins FROM 'INSERT INTO dialect_items SET v=1'")
+        .await?;
+    server.setup_session(port).await.unwrap();
+    for query in [
+        r"INSERT INTO dialect_items VALUES ('it\'s')",
+        "INSERT INTO dialect_items SET v=1",
+        "# hello\nINSERT INTO dialect_items VALUES (2)",
+        "EXECUTE ins",
+        "PREPARE batch FROM 'INSERT INTO dialect_items VALUES (''a;b'')'; EXECUTE batch; DEALLOCATE PREPARE batch",
+    ] {
+        server.start_test(port, "dialect").await.unwrap();
+        proxy.query_drop(query).await?;
+        server.end_test(port).await.unwrap();
+        assert_eq!(
+            direct
+                .query_first::<u64, _>("SELECT COUNT(*) FROM dialect_items")
+                .await?,
+            Some(0),
+            "{query}"
+        );
+    }
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}

@@ -102,10 +102,14 @@ The following SQL patterns are tracked (MySQL and PostgreSQL):
 - `TRUNCATE table_name ...`
 - `WITH ... INSERT/UPDATE/DELETE ...` (CTEs)
 - Multiple write statements in one query message
+- MySQL `INSERT ... SET` and SQL `PREPARE ... FROM 'literal SQL'` followed by `EXECUTE` in the same or a later query message
+- PostgreSQL `COPY table FROM STDIN`, `MERGE`, multi-table `TRUNCATE` and SQL `PREPARE ... AS` followed by `EXECUTE`
 
 **Not tracked:** SQL constructs that the parser cannot resolve to concrete target
-tables, including some multi-table statements and writable CTEs (such as PostgreSQL's
-`WITH ... AS (DELETE ...) INSERT ...`).
+tables, including MySQL `PREPARE ... FROM @variable`, some multi-table
+statements and writable CTEs (such as PostgreSQL's
+`WITH ... AS (DELETE ...) INSERT ...`). If parsing fails, writes in that
+query message can escape cleanup even when `test/end` succeeds.
 
 ## Parallel testing
 

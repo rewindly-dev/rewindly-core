@@ -179,11 +179,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
 use crate::bench::{BenchGuard, MESSAGES_PROXIED, SQL_PARSED};
 use crate::engine::{
     mysql::MySqlProtocol, postgres::PostgresProtocol, BufferedReader, BuiltInWireProtocol,
-    ClientIntent, ClientMessage, ConnectionState, ProtocolError, ProtocolResult, ServerIntent,
-    ServerMessage, UpstreamReader, WireProtocol,
+    ClientIntent, ClientMessage, ConnectionState, PreparedModification, ProtocolError,
+    ProtocolResult, ServerIntent, ServerMessage, UpstreamReader, WireProtocol,
 };
 use crate::session::SharedSessionManager;
-use crate::sql_parser::{parse_sql, SqlCommand};
+use crate::sql_parser::{
+    parse_for_connection, parse_postgres, QuoteStyle, SqlAction, SqlCommand, SqlStatements,
+};
 
 struct SharedConnectionState {
     state: Mutex<Box<dyn ConnectionState>>,
@@ -500,6 +502,7 @@ async fn handle_connection(
             handle_upstream_to_client(
                 upstream_reader,
                 client_write,
+                sessions,
                 conn_state,
                 protocol,
                 &session_key,
@@ -694,6 +697,8 @@ async fn handle_client_to_upstream(
     session_key: &str,
 ) -> anyhow::Result<()> {
     let built_in = protocol.built_in();
+    let mut prepared = SqlStatements::new();
+    let mut copy_syncs = 0;
     let mut batch = Vec::new();
     let mut frame = Vec::new();
     loop {
@@ -727,17 +732,17 @@ async fn handle_client_to_upstream(
                 MESSAGES_PROXIED.inc();
             }
 
+            observe_copy_boundary(message.intent(), &mut copy_syncs, &conn_state);
             let track = match message.intent() {
-                ClientIntent::Query { .. }
-                | ClientIntent::Execute { .. }
-                | ClientIntent::ExecuteId(_) => testing.load(Ordering::Acquire),
-                ClientIntent::Other => false,
+                ClientIntent::ExecuteId(_) => testing.load(Ordering::Acquire),
+                ClientIntent::CopyEnd | ClientIntent::Other => false,
                 // A statement or portal can be prepared or bound before the test starts.
                 _ => true,
             };
             if track {
                 let _bench = BenchGuard::for_key(session_key, "proxy.process_intent");
                 process_client_intent(
+                    &mut prepared,
                     &message,
                     &sessions,
                     &conn_state,
@@ -775,6 +780,7 @@ async fn handle_client_to_upstream(
 async fn handle_upstream_to_client(
     mut upstream_read: UpstreamReader,
     mut client_write: tokio::net::tcp::OwnedWriteHalf,
+    sessions: SharedSessionManager,
     conn_state: ConnectionStateHandle,
     protocol: Arc<dyn WireProtocol>,
     session_key: &str,
@@ -807,7 +813,11 @@ async fn handle_upstream_to_client(
                 }
             };
 
-            handle_prepare_response(message.intent(), &conn_state, session_key);
+            if let Some(change) =
+                handle_prepare_response(message.intent(), &conn_state, session_key)
+            {
+                record_prepared_write(&sessions, session_key, &change);
+            }
 
             frame = message.into_raw();
             if greeting {
@@ -861,18 +871,21 @@ fn handle_prepare_response(
     intent: &ServerIntent,
     conn_state: &ConnectionStateHandle,
     session_key: &str,
-) {
+) -> Option<PreparedModification> {
     if matches!(intent, ServerIntent::Other)
         || !conn_state.has_pending_prepares.load(Ordering::Acquire)
     {
-        return;
+        return None;
     }
 
     let mut state = lock_connection_state(conn_state);
     if !state.has_pending_prepares() {
-        return;
+        return None;
     }
+    let mut write = None;
     match intent {
+        ServerIntent::CommandComplete => write = state.on_command_complete(),
+        ServerIntent::CloseComplete => state.on_prepare_ok(None),
         ServerIntent::PrepareOk { stmt_id } => {
             state.on_prepare_response(*stmt_id);
             debug!("Prepare OK received on {}", session_key);
@@ -881,9 +894,11 @@ fn handle_prepare_response(
             state.on_prepare_error();
             debug!("Prepare error received on {}", session_key);
         }
+        ServerIntent::Ready => state.on_ready(),
         ServerIntent::Other => unreachable!(),
     }
     refresh_connection_state_flags(conn_state, state.as_ref());
+    write
 }
 
 fn buffered_server_frame_length(protocol: BuiltInWireProtocol, buffer: &[u8]) -> Option<usize> {
@@ -902,7 +917,28 @@ fn release_large_buffer(buffer: &mut Vec<u8>) {
 
 // Client intent processing
 
+// A client may pipeline Sync immediately after Execute, before the server
+// announces COPY IN. Count these on the frontend, including outside tests.
+// Only CopyDone/CopyFail confirms that they were sent during COPY.
+fn observe_copy_boundary(
+    intent: &ClientIntent,
+    syncs: &mut u64,
+    conn_state: &ConnectionStateHandle,
+) {
+    match intent {
+        ClientIntent::Execute { .. } | ClientIntent::Query { .. } => *syncs = 0,
+        ClientIntent::Sync => *syncs += 1,
+        ClientIntent::CopyEnd if *syncs != 0 => {
+            let mut state = lock_connection_state(conn_state);
+            state.on_copy_end(std::mem::take(syncs));
+            refresh_connection_state_flags(conn_state, state.as_ref());
+        }
+        _ => {}
+    }
+}
+
 fn process_client_intent(
+    prepared: &mut SqlStatements,
     message: &crate::engine::ClientMessage,
     sessions: &SharedSessionManager,
     conn_state: &ConnectionStateHandle,
@@ -912,12 +948,12 @@ fn process_client_intent(
     match message.intent() {
         ClientIntent::Query { sql } => {
             if let Some(sql) = message.text(sql) {
-                handle_query(sql, sessions, protocol, session_key);
+                handle_query(sql, prepared, sessions, conn_state, protocol, session_key);
             }
         }
         ClientIntent::Prepare { name, sql } => {
             if let (Some(name), Some(sql)) = (message.text(name), message.text(sql)) {
-                handle_prepare(name, sql, conn_state, protocol, session_key);
+                handle_prepare(name, sql, prepared, conn_state, protocol, session_key);
             }
         }
         ClientIntent::Bind { portal, statement } => {
@@ -937,19 +973,32 @@ fn process_client_intent(
         ClientIntent::Close(target) => {
             handle_close(target, conn_state, session_key);
         }
-        ClientIntent::Other => {}
+        ClientIntent::Sync => {
+            let mut state = lock_connection_state(conn_state);
+            state.on_sync();
+            refresh_connection_state_flags(conn_state, state.as_ref());
+        }
+        ClientIntent::CopyEnd | ClientIntent::Other => {}
     }
 }
 
 fn handle_query(
     sql: &str,
+    prepared: &mut SqlStatements,
     sessions: &SharedSessionManager,
+    conn_state: &ConnectionStateHandle,
     protocol: &dyn WireProtocol,
     session_key: &str,
 ) {
     debug!("SQL on {}: {}", session_key, sql);
-    for (table, requires_restore, restore_all_dependents) in extract_modified_tables(sql, protocol)
-    {
+    let mut actions = Vec::new();
+    let modifications = extract_modified_tables(sql, protocol, prepared, &mut actions);
+    if matches!(protocol.built_in(), Some(BuiltInWireProtocol::Postgres)) {
+        let mut state = lock_connection_state(conn_state);
+        state.on_sql_query(actions);
+        refresh_connection_state_flags(conn_state, state.as_ref());
+    }
+    for (table, requires_restore, restore_all_dependents) in modifications {
         debug!("Touched table on {}: {}", session_key, table);
         sessions.record_modification(session_key, table, requires_restore, restore_all_dependents);
     }
@@ -958,30 +1007,23 @@ fn handle_query(
 fn handle_prepare(
     name: &str,
     sql: &str,
+    prepared: &mut SqlStatements,
     conn_state: &ConnectionStateHandle,
     protocol: &dyn WireProtocol,
     session_key: &str,
 ) {
     debug!("SQL (prepare) on {}: {}", session_key, sql);
-    let modification = extract_modified_table(sql, protocol);
-    if let Some((ref table, _, _)) = modification {
-        debug!(
-            "Prepare on {}: stmt='{}' table='{}'",
-            session_key, name, table
-        );
-    }
-    let (table, requires_restore, restore_all_dependents) = modification
-        .map(|(table, requires_restore, restore_all_dependents)| {
-            (Some(table), requires_restore, restore_all_dependents)
-        })
-        .unwrap_or((None, false, false));
+    let mut actions = Vec::new();
+    let modifications = extract_modified_tables(sql, protocol, prepared, &mut actions);
+    let restore = modifications.iter().any(|m| m.1);
+    let cascade = modifications.iter().any(|m| m.2);
+    let tables = modifications.into_iter().map(|m| m.0).collect();
     let mut state = lock_connection_state(conn_state);
-    state.on_prepare_with_restore(
-        name.to_string(),
-        table,
-        requires_restore,
-        restore_all_dependents,
-    );
+    if let Some((_, action)) = actions.pop() {
+        state.on_sql_parse(name.to_owned(), action);
+    } else {
+        state.on_prepare_tables(name.to_owned(), tables, restore, cascade);
+    }
     refresh_connection_state_flags(conn_state, state.as_ref());
 }
 
@@ -1012,12 +1054,18 @@ fn handle_execute(
     conn_state: &ConnectionStateHandle,
     session_key: &str,
 ) {
-    if !conn_state.has_modifying_statements.load(Ordering::Acquire) {
+    if matches!(id, ClientStatement::Id(_))
+        && !conn_state.has_modifying_statements.load(Ordering::Acquire)
+    {
         return;
     }
-    let state = lock_connection_state(conn_state);
+    let mut state = lock_connection_state(conn_state);
     let modification = match id {
-        ClientStatement::Name(name) => state.lookup_execute_modification(name),
+        ClientStatement::Name(name) => {
+            state.on_portal_execute(name);
+            refresh_connection_state_flags(conn_state, state.as_ref());
+            state.lookup_execute_modification(name)
+        }
         ClientStatement::Id(id) => state.lookup_execute_id(id),
     };
     if let Some(modification) = modification {
@@ -1025,9 +1073,23 @@ fn handle_execute(
             "Touched table (via prepared stmt) on {}: {}",
             session_key, modification.table
         );
+        record_prepared_write(sessions, session_key, &modification);
+    }
+}
+
+fn record_prepared_write(
+    sessions: &SharedSessionManager,
+    session_key: &str,
+    modification: &PreparedModification,
+) {
+    for table in modification
+        .additional_tables
+        .iter()
+        .chain([&modification.table])
+    {
         sessions.record_modification(
             session_key,
-            modification.table.as_str(),
+            table.as_str(),
             modification.requires_restore,
             modification.restore_all_dependents,
         );
@@ -1045,15 +1107,25 @@ fn handle_close(
     debug!("Closed {:?} on {}", target, session_key);
 }
 
-fn extract_modified_table(sql: &str, protocol: &dyn WireProtocol) -> Option<(String, bool, bool)> {
-    extract_modified_tables(sql, protocol).into_iter().next()
-}
-
-fn extract_modified_tables(sql: &str, protocol: &dyn WireProtocol) -> Vec<(String, bool, bool)> {
+fn extract_modified_tables(
+    sql: &str,
+    protocol: &dyn WireProtocol,
+    prepared: &mut SqlStatements,
+    actions: &mut Vec<(usize, SqlAction)>,
+) -> Vec<(String, bool, bool)> {
     if crate::bench::is_enabled() {
         SQL_PARSED.inc();
     }
-    let modifications = match parse_sql(sql) {
+    let command = if matches!(protocol.built_in(), Some(BuiltInWireProtocol::Postgres)) {
+        parse_postgres(sql, actions)
+    } else {
+        parse_for_connection(
+            sql,
+            protocol.quote_style() == QuoteStyle::Backtick,
+            prepared,
+        )
+    };
+    let modifications = match command {
         SqlCommand::ModifyTable(modification) => vec![modification],
         SqlCommand::ModifyTables(modifications) => modifications,
         SqlCommand::Other => return Vec::new(),
@@ -1271,6 +1343,47 @@ mod tests {
         frame
     }
 
+    async fn check_pipeline_recovery(
+        client: &mut TcpStream,
+        server: &mut TcpStream,
+        sessions: &SharedSessionManager,
+        key: &str,
+    ) {
+        let sync = postgres_frame(b'S', b"");
+        let ready = postgres_frame(b'Z', b"I");
+        let error = postgres_frame(b'E', b"Mfailed\0\0");
+        let failed = [
+            postgres_frame(b'P', b"bad\0invalid\0\0\0"),
+            postgres_frame(b'P', b"ignored\0SELECT 1\0\0\0"),
+            sync.clone(),
+        ]
+        .concat();
+        forward(client, server, &failed).await;
+        forward(server, client, &[error.clone(), ready.clone()].concat()).await;
+        let prepare = postgres_frame(b'P', b"insert\0INSERT INTO items VALUES (2)\0\0\0");
+        forward(client, server, &[prepare, sync.clone()].concat()).await;
+        forward(
+            server,
+            client,
+            &[postgres_frame(b'1', b""), ready.clone()].concat(),
+        )
+        .await;
+        forward(client, server, &postgres_frame(b'Q', b"SELECT 1/0\0")).await;
+        forward(server, client, &[error, ready].concat()).await;
+        sessions.start_test(key, "recovery".into()).unwrap();
+        let execute = [
+            postgres_frame(b'B', b"p\0insert\0\0\0\0\0\0\0"),
+            postgres_frame(b'E', b"p\0\0\0\0\0"),
+            sync,
+        ]
+        .concat();
+        forward(client, server, &execute).await;
+        assert_eq!(
+            sessions.end_test(key).unwrap(),
+            (vec![r#""items""#.to_owned()], vec![])
+        );
+    }
+
     async fn check_postgres_pipeline(
         client: &mut TcpStream,
         server: &mut TcpStream,
@@ -1334,7 +1447,10 @@ mod tests {
                 (vec![r#""items""#.to_owned()], vec![])
             );
             sessions.cleanup_succeeded(&key);
+            forward(&mut server, &mut client, &postgres_frame(b'Z', b"I")).await;
             check_postgres_pipeline(&mut client, &mut server, &sessions, &key).await;
+            sessions.cleanup_succeeded(&key);
+            check_pipeline_recovery(&mut client, &mut server, &sessions, &key).await;
         })
         .await
         .unwrap();

@@ -2743,5 +2743,332 @@ async fn combined_cleanup_reconnects_when_its_backend_is_terminated() {
         .unwrap();
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
+#[tokio::test]
+async fn tracks_copy_sql_execute_and_merge() {
+    require_database();
+    let direct = connect_to_postgres(&postgres_host(), postgres_port())
+        .await
+        .unwrap();
+    direct
+        .batch_execute("DROP TABLE IF EXISTS dialect_items; CREATE TABLE dialect_items(id int)")
+        .await
+        .unwrap();
+    let server = TestServer::start(14972).await;
+    let port = 14973;
+    server.create_session(port, postgres_port()).await.unwrap();
+    let proxy = connect_to_postgres("127.0.0.1", port).await.unwrap();
+    proxy
+        .batch_execute("PREPARE ins(int) AS INSERT INTO dialect_items VALUES ($1)")
+        .await
+        .unwrap();
+    server.setup_session(port).await.unwrap();
+    server.start_test(port, "copy").await.unwrap();
+    let sink = proxy
+        .copy_in("COPY dialect_items FROM STDIN WITH (FORMAT binary)")
+        .await
+        .unwrap();
+    let writer = tokio_postgres::binary_copy::BinaryCopyInWriter::new(
+        sink,
+        &[tokio_postgres::types::Type::INT4],
+    );
+    tokio::pin!(writer);
+    writer.as_mut().write(&[&42i32]).await.unwrap();
+    assert_eq!(writer.as_mut().finish().await.unwrap(), 1);
+    server.end_test(port).await.unwrap();
+    assert!(direct
+        .query("SELECT * FROM dialect_items", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    server.start_test(port, "after copy").await.unwrap();
+    assert!(proxy.prepare("SELECT FROM").await.is_err());
+    let insert = proxy
+        .prepare("INSERT INTO dialect_items VALUES (7)")
+        .await
+        .unwrap();
+    assert!(proxy.batch_execute("SELECT 1/0").await.is_err());
+    assert_eq!(proxy.execute(&insert, &[]).await.unwrap(), 1);
+    server.end_test(port).await.unwrap();
+    assert!(
+        direct
+            .query("SELECT * FROM dialect_items", &[])
+            .await
+            .unwrap()
+            .is_empty(),
+        "prepared insert leaked after COPY"
+    );
+    let mut queries = vec!["EXECUTE ins(5)"];
+    if direct
+        .query_one("SHOW server_version_num", &[])
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+        .parse::<u32>()
+        .unwrap()
+        >= 150000
+    {
+        queries.push("MERGE INTO dialect_items t USING (VALUES (1)) s(id) ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id)");
+    }
+    for sql in queries {
+        server.start_test(port, "dialect").await.unwrap();
+        proxy.batch_execute(sql).await.unwrap();
+        server.end_test(port).await.unwrap();
+        assert!(
+            direct
+                .query("SELECT * FROM dialect_items", &[])
+                .await
+                .unwrap()
+                .is_empty(),
+            "{sql}"
+        );
+    }
+    server.delete_session(port).await.unwrap();
+}
+
 #[path = "postgres/pool.rs"]
 mod pool;
+
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
+#[tokio::test]
+async fn duplicate_sql_prepare_retains_original_insert() -> anyhow::Result<()> {
+    require_database();
+    let server = TestServer::start(14977).await;
+    let port = 14978;
+    server.create_session(port, postgres_port()).await.unwrap();
+    let proxy = connect_to_postgres("127.0.0.1", port).await?;
+    proxy
+        .batch_execute(
+            "DROP TABLE IF EXISTS duplicate_items; CREATE TABLE duplicate_items(id int);
+        PREPARE x AS INSERT INTO duplicate_items VALUES (1)",
+        )
+        .await?;
+    server.setup_session(port).await.unwrap();
+    server.start_test(port, "duplicate").await.unwrap();
+    let error = proxy
+        .batch_execute("PREPARE x AS SELECT 1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some(&tokio_postgres::error::SqlState::DUPLICATE_PSTATEMENT)
+    );
+    proxy.batch_execute("EXECUTE x").await?;
+    server.end_test(port).await.unwrap();
+    assert!(proxy
+        .query("SELECT * FROM duplicate_items", &[])
+        .await?
+        .is_empty());
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}
+
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
+#[tokio::test]
+async fn retry_failed_sql_prepare() -> anyhow::Result<()> {
+    require_database();
+    let server = TestServer::start(14979).await;
+    let port = 14980;
+    server.create_session(port, postgres_port()).await.unwrap();
+    let proxy = connect_to_postgres("127.0.0.1", port).await?;
+    proxy
+        .batch_execute("DROP TABLE IF EXISTS retry_items; CREATE TABLE retry_items(id int)")
+        .await?;
+    server.setup_session(port).await.unwrap();
+    server.start_test(port, "retry prepare").await.unwrap();
+    let err = proxy
+        .batch_execute("PREPARE x AS INSERT INTO rw_missing_table VALUES (1)")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE)
+    );
+    proxy
+        .batch_execute("PREPARE x AS INSERT INTO retry_items VALUES (1)")
+        .await?;
+    proxy.batch_execute("EXECUTE x").await?;
+    assert_eq!(
+        proxy.query("SELECT * FROM retry_items", &[]).await?.len(),
+        1
+    );
+    server.end_test(port).await.unwrap();
+    assert!(proxy
+        .query("SELECT * FROM retry_items", &[])
+        .await?
+        .is_empty());
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}
+
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
+#[tokio::test]
+async fn rejected_deallocate_keeps_sql_prepare() -> anyhow::Result<()> {
+    require_database();
+    let server = TestServer::start(14981).await;
+    let port = 14982;
+    server.create_session(port, postgres_port()).await.unwrap();
+    let proxy = connect_to_postgres("127.0.0.1", port).await?;
+    proxy
+        .batch_execute(
+            "DROP TABLE IF EXISTS retained_items; CREATE TABLE retained_items(id int);
+        PREPARE x AS INSERT INTO retained_items VALUES (1)",
+        )
+        .await?;
+    server.setup_session(port).await.unwrap();
+    server
+        .start_test(port, "rejected deallocate")
+        .await
+        .unwrap();
+    assert!(proxy.batch_execute("BEGIN; SELECT 1/0").await.is_err());
+    let err = proxy.batch_execute("DEALLOCATE x").await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)
+    );
+    proxy
+        .batch_execute("ROLLBACK; BEGIN; EXECUTE x; COMMIT")
+        .await?;
+    assert_eq!(
+        proxy
+            .query("SELECT * FROM retained_items", &[])
+            .await?
+            .len(),
+        1
+    );
+    server.end_test(port).await.unwrap();
+    assert!(proxy
+        .query("SELECT * FROM retained_items", &[])
+        .await?
+        .is_empty());
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}
+
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
+#[tokio::test]
+async fn sql_prepare_commits_only_completed_commands() -> anyhow::Result<()> {
+    require_database();
+    let server = TestServer::start(14983).await;
+    let port = 14984;
+    server.create_session(port, postgres_port()).await.unwrap();
+    let proxy = connect_to_postgres("127.0.0.1", port).await?;
+    proxy
+        .batch_execute("DROP TABLE IF EXISTS batch_items; CREATE TABLE batch_items(id int)")
+        .await?;
+    server.setup_session(port).await.unwrap();
+    let err = proxy
+        .batch_execute(
+            "SELECT 1; PREPARE x AS INSERT INTO batch_items VALUES (1);
+        SELECT 1/0; DEALLOCATE x",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&tokio_postgres::error::SqlState::DIVISION_BY_ZERO)
+    );
+    server.start_test(port, "partial batch").await.unwrap();
+    proxy.batch_execute("EXECUTE x").await?;
+    server.end_test(port).await.unwrap();
+    assert!(proxy
+        .query("SELECT * FROM batch_items", &[])
+        .await?
+        .is_empty());
+
+    server.start_test(port, "rebind").await.unwrap();
+    proxy
+        .batch_execute("DEALLOCATE x; PREPARE x AS INSERT INTO batch_items VALUES (2); EXECUTE x")
+        .await?;
+    server.end_test(port).await.unwrap();
+    assert!(proxy
+        .query("SELECT * FROM batch_items", &[])
+        .await?
+        .is_empty());
+
+    server.start_test(port, "extended SQL").await.unwrap();
+    let deallocate = proxy.prepare("DEALLOCATE x").await?;
+    proxy.execute(&deallocate, &[]).await?;
+    proxy
+        .execute("PREPARE x AS INSERT INTO batch_items VALUES (3)", &[])
+        .await?;
+    proxy.execute("EXECUTE x", &[]).await?;
+    assert_eq!(
+        proxy.query("SELECT * FROM batch_items", &[]).await?.len(),
+        1
+    );
+    server.end_test(port).await.unwrap();
+    assert!(proxy
+        .query("SELECT * FROM batch_items", &[])
+        .await?
+        .is_empty());
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}
+
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
+#[tokio::test]
+async fn sql_execute_uses_driver_prepared_statement() -> anyhow::Result<()> {
+    require_database();
+    let server = TestServer::start(14985).await;
+    let port = 14986;
+    server.create_session(port, postgres_port()).await.unwrap();
+    let proxy = connect_to_postgres("127.0.0.1", port).await?;
+    proxy
+        .batch_execute("DROP TABLE IF EXISTS driver_items; CREATE TABLE driver_items(id int)")
+        .await?;
+    let sql = "INSERT INTO driver_items VALUES ($1)";
+    let statement = proxy.prepare(sql).await?;
+    let name: String = proxy
+        .query_one(
+            "SELECT quote_ident(name) FROM pg_prepared_statements
+             WHERE statement = $1 AND NOT from_sql",
+            &[&sql],
+        )
+        .await?
+        .get(0);
+    server.setup_session(port).await.unwrap();
+    server
+        .start_test(port, "SQL execute of wire Parse")
+        .await
+        .unwrap();
+    proxy
+        .batch_execute(&format!(
+            "BEGIN; EXECUTE {name}(1); ROLLBACK; BEGIN; EXECUTE {name}(2); COMMIT"
+        ))
+        .await?;
+    assert_eq!(
+        proxy
+            .query_one("SELECT id FROM driver_items", &[])
+            .await?
+            .get::<_, i32>(0),
+        2
+    );
+    server.end_test(port).await.unwrap();
+    assert!(proxy
+        .query("SELECT * FROM driver_items", &[])
+        .await?
+        .is_empty());
+    // A rejected SQL PREPARE must not replace the driver's plan.
+    server
+        .start_test(port, "duplicate across protocols")
+        .await
+        .unwrap();
+    let error = proxy
+        .batch_execute(&format!("PREPARE {name} AS SELECT 1"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some(&tokio_postgres::error::SqlState::DUPLICATE_PSTATEMENT)
+    );
+    proxy.execute(&statement, &[&3i32]).await?;
+    server.end_test(port).await.unwrap();
+    assert!(proxy
+        .query("SELECT * FROM driver_items", &[])
+        .await?
+        .is_empty());
+    drop(statement);
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}

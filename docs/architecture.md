@@ -90,8 +90,23 @@ The proxy has two asynchronous directions:
 1. Client to upstream: decode protocol frames, update prepared-statement state,
    derive SQL intent, record modified tables, and forward the original bytes.
 2. Upstream to client: decode enough server intent to confirm or reject
-   prepared-statement state, then forward the original bytes. MySQL tracking clears `CLIENT_SSL` in the initial
+   prepared-statement state. MySQL tracking clears `CLIENT_SSL` in the initial
    greeting because the proxy needs plaintext. Other response bytes pass through.
+   PostgreSQL tracks pending Parse requests by Sync boundary. An error rolls
+   back unconfirmed registrations through that boundary, preserving later groups.
+   CopyDone and CopyFail cancel the count of Sync messages sent during COPY IN
+   because the server ignores them. The following Sync closes the group.
+
+PostgreSQL wire Parse and SQL `PREPARE` share statement names on a connection.
+SQL `EXECUTE` can run a statement prepared by the driver. Pending Parse and
+Close requests retain the prior plan until the server confirms the change.
+
+SQL-level `PREPARE`, `DEALLOCATE` and `DISCARD ALL` take effect
+in the tracker on CommandComplete. The proxy matches each response to its
+position in the query or Sync group and resolves `EXECUTE` using the
+confirmed statement at that position. Errors discard only unfinished
+commands in that group. A wire Parse of SQL-level `PREPARE` records the
+plan until portal execution.
 
 Frames that have already arrived together may be coalesced into one socket
 write. Batching never waits for a future frame and therefore does not add an

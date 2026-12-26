@@ -37,6 +37,7 @@ impl ConnectionState for MySqlConnectionState {
     ) {
         self.pending_prepares
             .push_back(table.map(|table| PreparedModification {
+                additional_tables: Vec::new(),
                 table,
                 requires_restore,
                 restore_all_dependents,

@@ -207,13 +207,17 @@ impl PostgresProtocol {
         };
 
         match msg_type? {
+            b'c' | b'f' => Some(ClientIntent::CopyEnd),
+            b'S' => Some(ClientIntent::Sync),
             MSG_QUERY => Some(ClientIntent::Query {
                 sql: MessageText::Raw(next_text()?),
             }),
             MSG_PARSE => {
                 let name = next_text()?;
                 let sql = next_text()?;
-                if sql.is_empty() {
+                // An empty statement still gets ParseComplete. Distinguish
+                // it from a truncated packet missing the parameter count.
+                if sql.is_empty() && payload.len() - cursor < 2 {
                     return None;
                 }
 
@@ -249,6 +253,9 @@ impl PostgresProtocol {
         };
 
         match msg_type {
+            b'C' | b'I' | b's' => ServerIntent::CommandComplete,
+            b'3' => ServerIntent::CloseComplete,
+            b'Z' => ServerIntent::Ready,
             MSG_PARSE_COMPLETE => ServerIntent::PrepareOk { stmt_id: None },
             MSG_ERROR_RESPONSE => ServerIntent::Error,
             _ => ServerIntent::Other,
@@ -453,6 +460,18 @@ mod tests {
     }
 
     #[test]
+    fn empty_parse_still_expects_parse_complete() {
+        let payload = b"s1\0\0\0\0";
+        assert_eq!(
+            PostgresProtocol::parse_client_intent(Some(MSG_PARSE), payload, 0),
+            ClientIntent::Prepare {
+                name: MessageText::Raw(0..2),
+                sql: MessageText::Raw(3..3)
+            }
+        );
+    }
+
+    #[test]
     fn test_parse_client_intent_prepare_unnamed() {
         let mut payload = Vec::new();
         payload.extend_from_slice(b"\0"); // empty name
@@ -553,10 +572,10 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_server_intent_other() {
+    fn test_parse_server_intent_command_complete() {
         assert_eq!(
-            PostgresProtocol::parse_server_intent(Some(b'C'), &[]), // CommandComplete
-            ServerIntent::Other
+            PostgresProtocol::parse_server_intent(Some(b'C'), &[]),
+            ServerIntent::CommandComplete
         );
     }
 

@@ -16,6 +16,7 @@ pub type BufferedReader = BufReader<OwnedReadHalf>;
 pub type UpstreamReader = BufReader<OwnedReadHalf>;
 
 use crate::pk_cache::{PkCache, PkColumnInfo, TableBaseline};
+use crate::sql_parser::SqlAction;
 
 /// Append exactly one payload, without zero-filling or consuming the next header.
 pub(super) async fn read_wire_payload<R: AsyncRead + Unpin>(
@@ -36,6 +37,10 @@ pub(super) async fn read_wire_payload<R: AsyncRead + Unpin>(
 /// What the client intends to do with this message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientIntent {
+    /// PostgreSQL CopyDone or CopyFail.
+    CopyEnd,
+    /// PostgreSQL extended-query boundary.
+    Sync,
     /// Execute a text query directly.
     Query { sql: MessageText },
     /// Prepare a statement for later execution.
@@ -70,6 +75,12 @@ pub enum MessageText {
 /// What the server is responding with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerIntent {
+    /// PostgreSQL CommandComplete, EmptyQueryResponse or PortalSuspended.
+    CommandComplete,
+    /// PostgreSQL ReadyForQuery.
+    Ready,
+    /// Successful PostgreSQL Close response.
+    CloseComplete,
     /// Successful prepare response.
     PrepareOk { stmt_id: Option<u32> },
     /// Error response.
@@ -497,6 +508,7 @@ pub trait SqlDialect: Send + Sync {
 /// Data needed to track one modifying prepared statement.
 #[derive(Debug, Clone)]
 pub struct PreparedModification {
+    pub additional_tables: Vec<String>,
     pub table: String,
     pub requires_restore: bool,
     pub restore_all_dependents: bool,
@@ -504,6 +516,26 @@ pub struct PreparedModification {
 
 /// Connection-local state for tracking prepared statements.
 pub trait ConnectionState: Send {
+    fn on_sql_query(&mut self, _actions: Vec<(usize, SqlAction)>) {}
+    fn on_sql_parse(&mut self, _name: String, _action: SqlAction) {}
+    fn on_portal_execute(&mut self, _portal: &str) {}
+    fn on_command_complete(&mut self) -> Option<PreparedModification> {
+        None
+    }
+
+    fn on_copy_end(&mut self, _ignored_syncs: u64) {}
+    fn on_sync(&mut self) {}
+    fn on_ready(&mut self) {}
+    fn on_prepare_tables(
+        &mut self,
+        name: String,
+        mut tables: Vec<String>,
+        restore: bool,
+        cascade: bool,
+    ) {
+        self.on_prepare_with_restore(name, tables.pop(), restore, cascade);
+    }
+
     /// Called when a prepare request is received from the client.
     /// `table` is Some if the statement modifies a table, None otherwise.
     fn on_prepare(&mut self, stmt_name: String, table: Option<String>);
@@ -541,6 +573,7 @@ pub trait ConnectionState: Send {
     /// Look up all tracking metadata together when the protocol stores it that way.
     fn lookup_execute_modification(&self, id: &str) -> Option<Cow<'_, PreparedModification>> {
         Some(Cow::Owned(PreparedModification {
+            additional_tables: Vec::new(),
             table: self.lookup_execute_table(id)?,
             requires_restore: self.lookup_execute_requires_restore(id),
             restore_all_dependents: self.lookup_execute_restore_all_dependents(id),

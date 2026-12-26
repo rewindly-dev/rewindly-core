@@ -1,6 +1,8 @@
 use sqlparser::ast::{FromTable, ObjectName, SetExpr, Statement, TableObject};
-use sqlparser::dialect::GenericDialect;
+use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect};
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
+use std::collections::HashMap;
 
 /// A single part of a table name (schema or table)
 #[derive(Debug, PartialEq, Clone)]
@@ -146,7 +148,7 @@ pub enum SqlCommand {
     Other,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TableModification {
     pub table: TableInfo,
     pub requires_restore: bool,
@@ -184,6 +186,45 @@ fn extract_table_info(name: &ObjectName) -> Option<TableInfo> {
 }
 
 pub fn parse_sql(sql: &str) -> SqlCommand {
+    parse_for_connection(sql, false, &mut HashMap::new())
+}
+
+pub(crate) type SqlStatements = HashMap<String, Vec<TableModification>>;
+
+pub(crate) fn parse_for_connection(
+    sql: &str,
+    mysql: bool,
+    prepared: &mut SqlStatements,
+) -> SqlCommand {
+    parse_commands(sql, mysql, NamedStatements::Immediate(prepared))
+}
+
+// PostgreSQL applies named statements only when CommandComplete arrives.
+pub(crate) fn parse_postgres(sql: &str, actions: &mut Vec<(usize, SqlAction)>) -> SqlCommand {
+    parse_commands(sql, false, NamedStatements::Deferred(actions))
+}
+
+enum NamedStatements<'a> {
+    Immediate(&'a mut SqlStatements),
+    Deferred(&'a mut Vec<(usize, SqlAction)>),
+}
+
+impl NamedStatements<'_> {
+    fn targets(&mut self, position: usize, stmt: &Statement) -> Vec<TableModification> {
+        let Some(action) = sql_action(stmt) else {
+            return targets(stmt);
+        };
+        match self {
+            Self::Immediate(prepared) => action.apply(prepared),
+            Self::Deferred(actions) => {
+                actions.push((position, action));
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn parse_commands(sql: &str, mysql: bool, mut named: NamedStatements<'_>) -> SqlCommand {
     // Most application traffic is SELECT/transaction control. Avoid invoking
     // sqlparser unless the SQL contains a token that can introduce a data
     // modification. Scanning every token (rather than only the first one)
@@ -193,38 +234,49 @@ pub fn parse_sql(sql: &str) -> SqlCommand {
         return SqlCommand::Other;
     }
 
-    let dialect = GenericDialect {};
-    if let Some(prefix) = simple_bulk_values_prefix(sql) {
-        if let Ok(statements) = Parser::parse_sql(&dialect, prefix) {
-            if let [statement @ Statement::Insert(insert)] = statements.as_slice() {
-                if insert.on.is_none()
-                    && insert.source.as_ref().is_some_and(|query| {
-                        query.with.is_none() && matches!(query.body.as_ref(), SetExpr::Values(_))
-                    })
-                {
-                    if let Some(modification) = extract_modified_table(statement) {
-                        return SqlCommand::ModifyTable(modification);
-                    }
-                }
-            }
-        }
+    let dialect: &dyn Dialect = if mysql {
+        &MySqlDialect {}
+    } else {
+        &GenericDialect {}
+    };
+    if let Some(modification) = bulk_insert_target(sql, dialect) {
+        return SqlCommand::ModifyTable(modification);
     }
 
-    let statements = match Parser::parse_sql(&dialect, sql) {
-        Ok(stmts) => stmts,
+    let modifications = match Parser::parse_sql(dialect, sql) {
+        Ok(statements) => statements
+            .iter()
+            .enumerate()
+            .flat_map(|(position, stmt)| named.targets(position, stmt))
+            .collect::<Vec<_>>(),
+        Err(_) if mysql => match named {
+            NamedStatements::Immediate(prepared) => mysql_prepared_batch(sql, prepared),
+            NamedStatements::Deferred(_) => return SqlCommand::Other,
+        },
         Err(_) => return SqlCommand::Other,
     };
-
-    let modifications = statements
-        .iter()
-        .filter_map(extract_modified_table)
-        .collect::<Vec<_>>();
 
     match modifications.len() {
         0 => SqlCommand::Other,
         1 => SqlCommand::ModifyTable(modifications.into_iter().next().unwrap()),
         _ => SqlCommand::ModifyTables(modifications),
     }
+}
+
+fn bulk_insert_target(sql: &str, dialect: &dyn Dialect) -> Option<TableModification> {
+    let prefix = simple_bulk_values_prefix(sql)?;
+    let statements = Parser::parse_sql(dialect, prefix).ok()?;
+    let [statement @ Statement::Insert(insert)] = statements.as_slice() else {
+        return None;
+    };
+    let query = insert.source.as_ref()?;
+    if insert.on.is_some()
+        || query.with.is_some()
+        || !matches!(query.body.as_ref(), SetExpr::Values(_))
+    {
+        return None;
+    }
+    extract_modified_table(statement)
 }
 
 // For a bare INSERT ... VALUES list, parse only the header and first tuple
@@ -378,14 +430,146 @@ fn is_modifying_keyword(token: &[u8]) -> bool {
         b"delete",
         b"truncate",
         b"replace",
-        // Retain statements that may become supported by extract_modified_table.
-        // Sending these to sqlparser preserves current behavior in the meantime.
+        b"prepare",
+        b"execute",
+        b"deallocate",
+        b"discard",
         b"merge",
         b"copy",
         b"load",
     ]
     .iter()
     .any(|keyword| token.eq_ignore_ascii_case(keyword))
+}
+
+// sqlparser supports PREPARE ... AS, but MySQL embeds SQL in a string.
+// Split tokens so semicolons in strings and comments stay inside the statement.
+fn mysql_prepared_batch(sql: &str, prepared: &mut SqlStatements) -> Vec<TableModification> {
+    let Ok(mut tokens) = Tokenizer::new(&MySqlDialect {}, sql).tokenize() else {
+        return Vec::new();
+    };
+    tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+    let parts = tokens
+        .split(|token| *token == Token::SemiColon)
+        .filter(|part| !part.is_empty());
+    if !parts
+        .clone()
+        .any(|part| mysql_prepare_source(part).is_some())
+    {
+        return Vec::new();
+    }
+    let mut modifications = Vec::new();
+    for part in parts {
+        if let Some((name, source)) = mysql_prepare_source(part) {
+            mysql_prepare(name, source, prepared);
+            continue;
+        }
+        let mut parser = Parser::new(&MySqlDialect {}).with_tokens(part.to_vec());
+        if let Ok(statements) = parser.parse_statements() {
+            for statement in statements {
+                modifications.extend(match sql_action(&statement) {
+                    Some(action) => action.apply(prepared),
+                    None => targets(&statement),
+                });
+            }
+        }
+    }
+    modifications
+}
+
+fn mysql_prepare_source(tokens: &[Token]) -> Option<(&str, &Token)> {
+    let [Token::Word(command), Token::Word(name), Token::Word(from), source] = tokens else {
+        return None;
+    };
+    if command.value.eq_ignore_ascii_case("prepare") && from.value.eq_ignore_ascii_case("from") {
+        Some((&name.value, source))
+    } else {
+        None
+    }
+}
+
+fn mysql_prepare(name: &str, source: &Token, prepared: &mut SqlStatements) {
+    let key = name.to_lowercase();
+    prepared.remove(&key);
+    if let Token::SingleQuotedString(body) | Token::DoubleQuotedString(body) = source {
+        if let Ok(stmts) = Parser::parse_sql(&MySqlDialect {}, body) {
+            prepared.insert(key, stmts.iter().flat_map(targets).collect());
+        }
+    }
+}
+
+fn statement_name(name: &sqlparser::ast::Ident) -> String {
+    if name.quote_style == Some('"') {
+        name.value.clone()
+    } else {
+        name.value.to_lowercase()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SqlAction {
+    Clear,
+    Deallocate(String),
+    Execute(String),
+    Prepare(String, Vec<TableModification>),
+}
+
+impl SqlAction {
+    pub(crate) fn apply(self, prepared: &mut SqlStatements) -> Vec<TableModification> {
+        match self {
+            Self::Clear => prepared.clear(),
+            Self::Deallocate(name) => {
+                prepared.remove(&name);
+            }
+            Self::Execute(name) => return prepared.get(&name).cloned().unwrap_or_default(),
+            Self::Prepare(name, tables) => {
+                prepared.insert(name, tables);
+            }
+        }
+        Vec::new()
+    }
+}
+
+fn sql_action(stmt: &Statement) -> Option<SqlAction> {
+    match stmt {
+        Statement::Prepare {
+            name, statement, ..
+        } => Some(SqlAction::Prepare(statement_name(name), targets(statement))),
+        Statement::Discard {
+            object_type: sqlparser::ast::DiscardObject::ALL,
+        } => Some(SqlAction::Clear),
+        Statement::Deallocate { name, .. }
+            if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all") =>
+        {
+            Some(SqlAction::Clear)
+        }
+        Statement::Deallocate { name, .. } => Some(SqlAction::Deallocate(statement_name(name))),
+        Statement::Execute {
+            name: Some(name), ..
+        } => Some(SqlAction::Execute(statement_name(
+            name.0.first()?.as_ident()?,
+        ))),
+        _ => None,
+    }
+}
+
+fn targets(stmt: &Statement) -> Vec<TableModification> {
+    if let Statement::Truncate(truncate) = stmt {
+        return truncate
+            .table_names
+            .iter()
+            .filter_map(|target| extract_table_info(&target.name))
+            .map(|table| TableModification {
+                table,
+                requires_restore: true,
+                restore_all_dependents: matches!(
+                    truncate.cascade,
+                    Some(sqlparser::ast::CascadeOption::Cascade)
+                ),
+            })
+            .collect();
+    }
+    extract_modified_table(stmt).into_iter().collect()
 }
 
 fn extract_modified_table(stmt: &Statement) -> Option<TableModification> {
@@ -434,21 +618,21 @@ fn extract_modified_table(stmt: &Statement) -> Option<TableModification> {
             }
         }
 
-        Statement::Truncate(truncate) => {
-            // table_names is a Vec<TruncateTableTarget>
-            truncate
-                .table_names
-                .first()
-                .and_then(|target| extract_table_info(&target.name))
-                .map(|table| TableModification {
-                    table,
-                    requires_restore: true,
-                    restore_all_dependents: matches!(
-                        truncate.cascade,
-                        Some(sqlparser::ast::CascadeOption::Cascade)
-                    ),
-                })
-        }
+        Statement::Merge(merge) => match &merge.table {
+            sqlparser::ast::TableFactor::Table { name, .. } => {
+                extract_table_info(name).map(restorable)
+            }
+            _ => None,
+        },
+        Statement::Copy {
+            source: sqlparser::ast::CopySource::Table { table_name, .. },
+            to: false,
+            ..
+        } => extract_table_info(table_name).map(|table| TableModification {
+            table,
+            requires_restore: false,
+            restore_all_dependents: false,
+        }),
 
         // Handle CTEs: WITH ... INSERT/UPDATE/DELETE
         // These may be parsed as a Query with a body containing the DML statement
@@ -552,6 +736,88 @@ mod tests {
             let sql = format!("INSERT INTO items VALUES {values}{extra}");
             assert!(simple_bulk_values_prefix(&sql).is_none(), "{extra}");
         }
+    }
+
+    #[test]
+    fn mysql_writes_use_mysql_quoting_and_comments() {
+        for sql in [
+            r"INSERT INTO items VALUES ('it\'s')",
+            "INSERT INTO items SET id=?",
+            "# note\n INSERT INTO items VALUES (1)",
+        ] {
+            assert_eq!(
+                parse_for_connection(sql, true, &mut SqlStatements::new()),
+                table("items", false),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_execute_respects_connection_and_deallocation() {
+        let mut statements = SqlStatements::new();
+        let prepare = "PREPARE ins(int) AS INSERT INTO items VALUES ($1)";
+        assert_eq!(
+            parse_for_connection(prepare, false, &mut statements),
+            SqlCommand::Other
+        );
+        assert_eq!(parse_sql("EXECUTE ins(1)"), SqlCommand::Other);
+        assert_eq!(
+            parse_for_connection("EXECUTE INS(1)", false, &mut statements),
+            table("items", false)
+        );
+        parse_for_connection("DEALLOCATE ins", false, &mut statements);
+        assert_eq!(
+            parse_for_connection("EXECUTE ins(1)", false, &mut statements),
+            SqlCommand::Other
+        );
+    }
+
+    #[test]
+    fn sql_name_is_reusable_after_discard() {
+        let mut statements = SqlStatements::new();
+        let query = "PREPARE x AS INSERT INTO first_items VALUES (1)";
+        parse_for_connection(query, false, &mut statements);
+        assert_eq!(
+            parse_for_connection("EXECUTE x", false, &mut statements),
+            table("first_items", false)
+        );
+        parse_for_connection("DISCARD ALL", false, &mut statements);
+        let replace = "PREPARE x AS DELETE FROM next_items; EXECUTE x";
+        assert_eq!(
+            parse_for_connection(replace, false, &mut statements),
+            restore_table("next_items", false)
+        );
+    }
+
+    #[test]
+    fn mysql_prepared_batch_preserves_literals_and_execution_order() {
+        let mut statements = SqlStatements::new();
+        let sql="PREPARE x FROM 'INSERT INTO items VALUES (''a;b'')'; /* ; */ EXECUTE x; DEALLOCATE PREPARE x";
+        assert_eq!(
+            parse_for_connection(sql, true, &mut statements),
+            table("items", false)
+        );
+        assert_eq!(
+            parse_for_connection("EXECUTE x", true, &mut statements),
+            SqlCommand::Other
+        );
+    }
+
+    #[test]
+    fn copy_direction_and_all_truncate_targets() {
+        assert_eq!(parse_sql("COPY items FROM STDIN"), table("items", false));
+        assert_eq!(parse_sql("COPY items TO STDOUT"), SqlCommand::Other);
+        let SqlCommand::ModifyTables(mods) = parse_sql("TRUNCATE p, q CASCADE") else {
+            panic!("missing targets")
+        };
+        assert_eq!(
+            mods.iter().map(|m| m.table.full_name()).collect::<Vec<_>>(),
+            ["p", "q"]
+        );
+        assert!(mods
+            .iter()
+            .all(|m| m.requires_restore && m.restore_all_dependents));
     }
 
     #[test]
