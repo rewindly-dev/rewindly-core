@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -114,58 +114,6 @@ impl MySqlExecutor {
         }
     }
 
-    /// Get MySQL column type for temporary table based on COLUMN_TYPE
-    fn get_mysql_temp_col_type(column_type: &str, data_type: &str) -> String {
-        // Use COLUMN_TYPE for accurate type (e.g., "bigint unsigned", "varchar(36)")
-        let ct_lower = column_type.to_lowercase();
-        let dt_lower = data_type.to_lowercase();
-
-        // Integer types
-        if ct_lower.starts_with("bigint") {
-            return if ct_lower.contains("unsigned") {
-                "BIGINT UNSIGNED".to_string()
-            } else {
-                "BIGINT".to_string()
-            };
-        }
-        if ct_lower.starts_with("int")
-            || ct_lower.starts_with("smallint")
-            || ct_lower.starts_with("mediumint")
-        {
-            return if ct_lower.contains("unsigned") {
-                "INT UNSIGNED".to_string()
-            } else {
-                "INT".to_string()
-            };
-        }
-
-        // UUID-like (char(36) or varchar(36))
-        if (ct_lower.starts_with("char(36)") || ct_lower.starts_with("varchar(36)"))
-            && dt_lower != "text"
-        {
-            return "CHAR(36)".to_string();
-        }
-
-        for (prefix, sql_type) in [("varchar(", "VARCHAR"), ("char(", "CHAR")] {
-            if let Some(length) = ct_lower.strip_prefix(prefix) {
-                // Cap the index width and preserve the fallback for malformed lengths.
-                let length = length
-                    .strip_suffix(')')
-                    .and_then(|length| length.parse::<usize>().ok())
-                    .unwrap_or(255)
-                    .min(255);
-                return format!("{sql_type}({length})");
-            }
-        }
-
-        // Fallback to TEXT for unknown types (warning will be logged)
-        warn!(
-            "Unknown column type '{}' (data_type: '{}'), using TEXT",
-            column_type, data_type
-        );
-        "TEXT".to_string()
-    }
-
     /// Convert a MySQL Row value to SqlValue based on data type and column type
     fn row_to_sql_value(
         row: &Row,
@@ -187,34 +135,41 @@ impl MySqlExecutor {
         {
             if is_unsigned {
                 // Unsigned - use u64 to avoid overflow
-                if let Some(v) = row.get::<u64, _>(index) {
+                if let Some(v) = row.get_opt::<u64, _>(index).transpose()? {
                     return Ok(SqlValue::UnsignedInteger(v));
                 }
             } else {
                 // Signed - use i64
-                if let Some(v) = row.get::<i64, _>(index) {
+                if let Some(v) = row.get_opt::<i64, _>(index).transpose()? {
                     return Ok(SqlValue::Integer(v));
                 }
             }
         }
 
-        // String types (including UUID stored as char/varchar)
-        if let Some(v) = row.get::<String, _>(index) {
-            // Check if it looks like UUID
-            if v.len() == 36 && v.chars().filter(|c| *c == '-').count() == 4 {
-                return Ok(SqlValue::Uuid(v));
-            }
-            return Ok(SqlValue::Text(v));
+        let bytes = row
+            .get_opt::<Vec<u8>, _>(index)
+            .context("missing primary key column")??;
+        if matches!(
+            dt_lower.as_str(),
+            "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob"
+        ) {
+            return Ok(SqlValue::Bytes(bytes));
         }
-
-        // Fallback
-        let v: String = row.get(index).unwrap_or_default();
-        Ok(SqlValue::Text(v))
+        Ok(SqlValue::Text(String::from_utf8(bytes)?))
     }
 
     /// Convert SqlValue to MySQL literal for INSERT
     fn sql_value_to_mysql_literal(value: &SqlValue) -> String {
         match value {
+            SqlValue::Bytes(bytes) => {
+                use std::fmt::Write;
+                let mut literal = String::from("X'");
+                for byte in bytes {
+                    write!(literal, "{byte:02x}").unwrap();
+                }
+                literal.push('\'');
+                literal
+            }
             SqlValue::Integer(i) => i.to_string(),
             SqlValue::UnsignedInteger(u) => u.to_string(),
             SqlValue::Text(s) => {
@@ -363,7 +318,7 @@ impl QueryExecutor for MySqlExecutor {
         _search_path: Option<&str>,
     ) -> anyhow::Result<Vec<PkColumnInfo>> {
         let mut conn = self.connection(connection_url).await?;
-        let columns = Self::read_pk_columns(&mut conn, table).await?;
+        let (columns, _) = Self::read_pk_columns(&mut conn, table).await?;
         conn.reset_connection(false);
         Ok(columns)
     }
@@ -380,8 +335,10 @@ impl QueryExecutor for MySqlExecutor {
         }
         let mut conn = self.connection(connection_url).await?;
         let max_query_bytes = Self::max_query_bytes(&mut conn, SELECT_PACKET_LIMIT).await?;
+        let (_, prefixes) = Self::read_pk_columns(&mut conn, table).await?;
         let baseline =
-            Self::read_table_baseline(&mut conn, table, pk_columns, max_query_bytes).await?;
+            Self::read_table_baseline(&mut conn, table, pk_columns, prefixes, max_query_bytes)
+                .await?;
         conn.reset_connection(false);
         Ok(baseline)
     }
@@ -400,11 +357,16 @@ impl QueryExecutor for MySqlExecutor {
         let mut conn = self.connection(connection_url).await?;
         let max_query_bytes = Self::max_query_bytes(&mut conn, SELECT_PACKET_LIMIT).await?;
         for table in tables {
-            let pk_columns = Self::read_pk_columns(&mut conn, table).await?;
+            let (pk_columns, prefixes) = Self::read_pk_columns(&mut conn, table).await?;
             if !pk_columns.is_empty() {
-                let baseline =
-                    Self::read_table_baseline(&mut conn, table, &pk_columns, max_query_bytes)
-                        .await?;
+                let baseline = Self::read_table_baseline(
+                    &mut conn,
+                    table,
+                    &pk_columns,
+                    prefixes,
+                    max_query_bytes,
+                )
+                .await?;
                 cache.insert(table.clone(), baseline);
             }
         }
@@ -420,18 +382,27 @@ impl QueryExecutor for MySqlExecutor {
 }
 
 impl MySqlExecutor {
-    async fn read_pk_columns(conn: &mut Conn, table: &str) -> anyhow::Result<Vec<PkColumnInfo>> {
-        let (_, table_name) = Self::parse_table_name(table);
+    async fn read_pk_columns(
+        conn: &mut Conn,
+        table: &str,
+    ) -> anyhow::Result<(Vec<PkColumnInfo>, HashMap<String, u64>)> {
+        let (schema, table_name) = Self::parse_table_name(table);
 
+        // MySQL also marks the first usable NOT NULL UNIQUE key as PRI
+        // when there is no explicit PRIMARY index. Keep those columns even
+        // when the optional prefix metadata has no matching row.
         let rows: Vec<Row> = conn
             .exec(
-                "SELECT column_name, data_type, column_type
-                 FROM information_schema.columns
-                 WHERE table_schema = DATABASE()
-                   AND table_name = ?
-                   AND column_key = 'PRI'
-                 ORDER BY ordinal_position",
-                (table_name,),
+                "SELECT c.column_name, c.data_type, c.column_type, s.sub_part
+                 FROM information_schema.columns c
+                 LEFT JOIN information_schema.statistics s
+                   ON s.table_schema=c.table_schema AND s.table_name=c.table_name
+                  AND s.column_name=c.column_name AND s.index_name='PRIMARY'
+                 WHERE c.table_schema = COALESCE(?, DATABASE())
+                   AND c.table_name = ?
+                   AND c.column_key = 'PRI'
+                 ORDER BY COALESCE(s.seq_in_index, c.ordinal_position)",
+                (schema, table_name),
             )
             .await?;
 
@@ -455,13 +426,23 @@ impl MySqlExecutor {
             );
         }
 
-        Ok(columns)
+        let mut prefixes = HashMap::new();
+        for (row, col) in rows.iter().zip(&columns) {
+            if let Some(length) = row
+                .get_opt::<Option<u64>, _>(3)
+                .context("missing key prefix metadata")??
+            {
+                prefixes.insert(col.name.clone(), length);
+            }
+        }
+        Ok((columns, prefixes))
     }
 
     async fn read_table_baseline(
         conn: &mut Conn,
         table: &str,
         pk_columns: &[PkColumnInfo],
+        prefixes: HashMap<String, u64>,
         max_query_bytes: usize,
     ) -> anyhow::Result<TableBaseline> {
         if pk_columns.is_empty() {
@@ -509,6 +490,7 @@ impl MySqlExecutor {
         );
 
         let mut baseline = TableBaseline::new(pk_columns.to_vec(), baseline_pks);
+        baseline.mysql_key_prefixes = prefixes;
         if !baseline.is_empty() {
             let version = Self::detect_version(conn).await?;
             baseline.mysql_cleanup_batches = Some(Self::cached_cleanup_queries(
@@ -872,6 +854,24 @@ impl MySqlExecutor {
         Ok(())
     }
 
+    fn baseline_index(baseline: &TableBaseline) -> String {
+        // Match the source index limits while retaining the entire value
+        // for the NOT EXISTS comparison.
+        let keys = baseline
+            .pk_columns
+            .iter()
+            .enumerate()
+            .map(
+                |(i, column)| match baseline.mysql_key_prefixes.get(&column.name) {
+                    Some(length) => format!("pk{i}({length})"),
+                    None => format!("pk{i}"),
+                },
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("PRIMARY KEY ({keys})")
+    }
+
     fn cached_cleanup_queries(
         table: &str,
         baseline: &TableBaseline,
@@ -885,30 +885,17 @@ impl MySqlExecutor {
         let insert_prefix = format!("INSERT INTO {name} VALUES ");
         let mut queries = Vec::new();
         Self::append_cleanup_query(&mut queries, drop_sql.clone(), max_query_bytes)?;
-        // Build column definitions for temporary table
-        let temp_col_defs: Vec<String> = baseline
+        // Inherit the actual key types, precision and collation from the source.
+        let projections = baseline
             .pk_columns
             .iter()
             .enumerate()
-            .map(|(i, col)| {
-                let col_type = Self::get_mysql_temp_col_type(
-                    col.column_type.as_deref().unwrap_or(""),
-                    &col.data_type,
-                );
-                format!("pk{} {}", i, col_type)
-            })
-            .collect();
-
-        // Build PRIMARY KEY clause
-        let pk_cols: Vec<String> = (0..baseline.pk_columns.len())
-            .map(|i| format!("pk{}", i))
-            .collect();
-
-        // Create temporary table
+            .map(|(i, col)| format!("{} AS pk{i}", dialect.quote_single_identifier(&col.name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let index = Self::baseline_index(baseline);
         let create_temp = format!(
-            "CREATE TEMPORARY TABLE {name} ({}, PRIMARY KEY ({}))",
-            temp_col_defs.join(", "),
-            pk_cols.join(", ")
+            "CREATE TEMPORARY TABLE {name} ({index}) AS SELECT {projections} FROM {table} LIMIT 0"
         );
         Self::append_cleanup_query(&mut queries, create_temp, max_query_bytes)?;
 
@@ -1072,6 +1059,7 @@ mod tests {
     }
 
     fn single_connection_url() -> String {
+        assert_eq!(std::env::var("REWINDLY_TEST_MYSQL").as_deref(), Ok("1"));
         let host = std::env::var("REWINDLY_TEST_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
         let port = std::env::var("REWINDLY_TEST_MYSQL_PORT").unwrap_or_else(|_| "3306".into());
         let user = std::env::var("REWINDLY_TEST_MYSQL_USER").unwrap_or_else(|_| "rewindly".into());
@@ -1082,12 +1070,10 @@ mod tests {
         )
     }
 
+    #[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
     #[tokio::test]
     async fn failed_cleanup_restores_foreign_key_checks_on_reused_connection() -> anyhow::Result<()>
     {
-        if std::env::var_os("REWINDLY_TEST_MYSQL").is_none() {
-            return Ok(());
-        }
         let url = single_connection_url();
         let executor = MySqlExecutor::default();
         let mut conn = executor.connection(&url).await?;
@@ -1111,11 +1097,9 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
     #[tokio::test]
     async fn cached_cleanup_reinstalls_baseline_after_disconnect() -> anyhow::Result<()> {
-        if std::env::var_os("REWINDLY_TEST_MYSQL").is_none() {
-            return Ok(());
-        }
         let url = single_connection_url();
         let executor = MySqlExecutor::default();
         let mut direct = Conn::new(Opts::from_url(&url)?).await?;
@@ -1156,11 +1140,9 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
     #[tokio::test]
     async fn reuses_and_resets_physical_connection_until_release() -> anyhow::Result<()> {
-        if std::env::var_os("REWINDLY_TEST_MYSQL").is_none() {
-            return Ok(());
-        }
         let url = single_connection_url();
         let executor = MySqlExecutor::default();
         let mut first = executor.connection(&url).await?;
@@ -1246,52 +1228,6 @@ mod tests {
         );
         assert_eq!(MySqlExecutor::parse_table_name("`users`"), (None, "users"));
         assert_eq!(MySqlExecutor::parse_table_name("users"), (None, "users"));
-    }
-
-    #[test]
-    fn maps_integer_column_types_for_temporary_tables() {
-        let cases = [
-            ("bigint", "bigint", "BIGINT"),
-            ("bigint unsigned", "bigint", "BIGINT UNSIGNED"),
-            ("int", "int", "INT"),
-            ("int unsigned", "int", "INT UNSIGNED"),
-            ("smallint", "smallint", "INT"),
-            ("smallint unsigned", "smallint", "INT UNSIGNED"),
-            ("mediumint", "mediumint", "INT"),
-            ("mediumint unsigned", "mediumint", "INT UNSIGNED"),
-        ];
-
-        for (column_type, data_type, expected) in cases {
-            assert_eq!(
-                MySqlExecutor::get_mysql_temp_col_type(column_type, data_type),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn maps_string_column_types_and_fallbacks_for_temporary_tables() {
-        let cases = [
-            ("char(36)", "char", "CHAR(36)"),
-            ("varchar(36)", "varchar", "CHAR(36)"),
-            ("varchar(36)", "text", "VARCHAR(36)"),
-            ("varchar(64)", "varchar", "VARCHAR(64)"),
-            ("varchar(1024)", "varchar", "VARCHAR(255)"),
-            ("varchar(invalid)", "varchar", "VARCHAR(255)"),
-            ("varchar(12", "varchar", "VARCHAR(255)"),
-            ("char(12)", "char", "CHAR(12)"),
-            ("char(1024)", "char", "CHAR(255)"),
-            ("char(invalid)", "char", "CHAR(255)"),
-            ("char(12", "char", "CHAR(255)"),
-            ("json", "json", "TEXT"),
-        ];
-
-        for (column_type, data_type, expected) in cases {
-            assert_eq!(
-                MySqlExecutor::get_mysql_temp_col_type(column_type, data_type),
-                expected
-            );
-        }
     }
 
     #[test]

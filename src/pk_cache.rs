@@ -5,6 +5,7 @@ use std::sync::Arc;
 /// SQL value that can be a primary key
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SqlValue {
+    Bytes(Vec<u8>),
     Integer(i64),
     UnsignedInteger(u64),
     Text(String),
@@ -50,6 +51,7 @@ pub struct TableBaseline {
     /// Baseline PK values (rows that existed at setup time)
     pub baseline_pks: HashSet<PkValue>,
     pub(crate) postgres_delete: Option<(String, Arc<str>)>,
+    pub(crate) mysql_key_prefixes: HashMap<String, u64>,
     pub(crate) mysql_cleanup_batches: Option<MySqlCleanupBatches>,
 }
 
@@ -72,6 +74,7 @@ impl TableBaseline {
             pk_columns,
             baseline_pks,
             postgres_delete: None,
+            mysql_key_prefixes: HashMap::new(),
             mysql_cleanup_batches: None,
         }
     }

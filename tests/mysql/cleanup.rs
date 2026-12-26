@@ -286,3 +286,185 @@ async fn mysql_insert_forms_are_cleaned_independently() -> anyhow::Result<()> {
     server.delete_session(port).await.unwrap();
     Ok(())
 }
+
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
+#[tokio::test]
+async fn text_prefix_primary_key_preserves_long_seed() -> anyhow::Result<()> {
+    require_database();
+    let (mut conn, executor, url) = fixture(
+        "DROP TABLE IF EXISTS prefix_items;
+        CREATE TABLE prefix_items (id TEXT, PRIMARY KEY(id(50)));
+        INSERT INTO prefix_items VALUES (REPEAT('x', 80))",
+    )
+    .await?;
+    let tables = ["prefix_items".to_owned()];
+    let cache = executor.cache_tables_baseline(&url, &tables, None).await?;
+    conn.query_drop("INSERT INTO prefix_items VALUES (CONCAT(REPEAT('x',49),'y'))")
+        .await?;
+    executor
+        .cleanup_with_pk_cache(&url, &tables, &cache, None)
+        .await?;
+    assert_eq!(
+        conn.query::<String, _>("SELECT id FROM prefix_items")
+            .await?,
+        ["x".repeat(80)]
+    );
+    Ok(())
+}
+
+async fn check_prefix_key(column: &str, seed: &str, inserted: &str) -> anyhow::Result<()> {
+    require_database();
+    let (mut conn, executor, url) = fixture(&format!(
+        "DROP TABLE IF EXISTS prefix_items;
+        CREATE TABLE prefix_items (id {column}, PRIMARY KEY(id(50))) DEFAULT CHARSET=utf8mb4;
+        INSERT INTO prefix_items VALUES ({seed})"
+    ))
+    .await?;
+    let tables = ["prefix_items".to_owned()];
+    let cache = executor.cache_tables_baseline(&url, &tables, None).await?;
+    for _ in 0..2 {
+        conn.query_drop(format!("INSERT INTO prefix_items VALUES ({inserted})"))
+            .await?;
+        executor
+            .cleanup_with_pk_cache(&url, &tables, &cache, None)
+            .await?;
+        assert_eq!(
+            conn.query::<u8, _>(format!(
+                "SELECT BINARY id = BINARY {seed} FROM prefix_items"
+            ))
+            .await?,
+            [1]
+        );
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
+#[tokio::test]
+async fn blob_prefix_preserves_invalid_utf8() -> anyhow::Result<()> {
+    check_prefix_key("BLOB", "X'FF0080'", "X'FF0081'").await
+}
+
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
+#[tokio::test]
+async fn wide_varchar_prefix_preserves_long_seed() -> anyhow::Result<()> {
+    check_prefix_key(
+        "VARCHAR(1000)",
+        "REPEAT('x',900)",
+        "CONCAT(REPEAT('x',49),'y')",
+    )
+    .await
+}
+
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
+#[tokio::test]
+async fn cached_unique_key_without_primary_preserves_seed() -> anyhow::Result<()> {
+    require_database();
+    let (mut direct, _, _) = fixture(
+        "DROP TABLE IF EXISTS unique_seed;
+        CREATE TABLE unique_seed (id INT NOT NULL UNIQUE);
+        INSERT INTO unique_seed VALUES (1)",
+    )
+    .await?;
+    let server = TestServer::start(14736).await;
+    let port = 14737;
+    server
+        .create_session_with_except_tables(
+            port,
+            mysql_port(),
+            serde_json::json!({"unique_seed":{"cached":true}}),
+        )
+        .await
+        .unwrap();
+    let mut proxy = Conn::new(Opts::from_url(&connection_url("127.0.0.1", port))?).await?;
+    server.setup_session(port).await.unwrap();
+    for prepared in [false, true] {
+        server.start_test(port, "unique key").await.unwrap();
+        if prepared {
+            proxy
+                .exec_drop("INSERT INTO unique_seed VALUES (?)", (2,))
+                .await?;
+        } else {
+            proxy
+                .query_drop("INSERT INTO unique_seed VALUES (2)")
+                .await?;
+        }
+        server.end_test(port).await.unwrap();
+        assert_eq!(
+            direct.query::<i32, _>("SELECT id FROM unique_seed").await?,
+            [1]
+        );
+    }
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}
+
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
+#[tokio::test]
+async fn cached_key_selection_respects_mysql_pri_columns() -> anyhow::Result<()> {
+    require_database();
+    let (mut conn, executor, url) = fixture(
+        "DROP TABLE IF EXISTS nullable_key,implicit_key,explicit_key;
+        CREATE TABLE nullable_key(id INT UNIQUE);
+        CREATE TABLE implicit_key(a INT NOT NULL,b INT NOT NULL,c INT NOT NULL,
+            UNIQUE KEY z_first(b,a), UNIQUE KEY a_other(c));
+        CREATE TABLE explicit_key(a INT NOT NULL UNIQUE,b INT PRIMARY KEY);
+        INSERT INTO implicit_key VALUES (1,1,1),(2,2,2)",
+    )
+    .await?;
+    let tables = ["nullable_key", "implicit_key", "explicit_key"].map(str::to_owned);
+    let cache = executor.cache_tables_baseline(&url, &tables, None).await?;
+    assert!(!cache.contains_key("nullable_key"));
+    let names = |name: &str| {
+        cache[name]
+            .pk_columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names("explicit_key"), ["b"]);
+    assert_eq!(names("implicit_key"), ["a", "b"]);
+    conn.query_drop("INSERT INTO implicit_key VALUES (1,2,3),(2,1,4)")
+        .await?;
+    executor
+        .cleanup_with_pk_cache(&url, &["implicit_key".to_owned()], &cache, None)
+        .await?;
+    assert_eq!(
+        conn.query::<i32, _>("SELECT c FROM implicit_key ORDER BY c")
+            .await?,
+        [1, 2]
+    );
+    Ok(())
+}
+
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
+#[tokio::test]
+async fn composite_prefixes_follow_the_explicit_primary_index() -> anyhow::Result<()> {
+    require_database();
+    let (mut conn, executor, url) = fixture(
+        "DROP TABLE IF EXISTS composite_prefix;
+         CREATE TABLE composite_prefix (
+             a VARCHAR(1000), b VARBINARY(1000), PRIMARY KEY (b(3), a(20)), KEY secondary (a(4))
+         ) DEFAULT CHARSET=utf8mb4;
+         INSERT INTO composite_prefix VALUES (REPEAT('x',900), X'FF0080'), (REPEAT('y',900), X'FF0081')",
+    ).await?;
+    let tables = ["composite_prefix".to_owned()];
+    let cache = executor.cache_tables_baseline(&url, &tables, None).await?;
+    conn.query_drop(
+        "INSERT INTO composite_prefix VALUES (REPEAT('x',900), X'FF0081'), (REPEAT('y',900), X'FF0080')",
+    ).await?;
+    executor
+        .cleanup_with_pk_cache(&url, &tables, &cache, None)
+        .await?;
+    let rows: Vec<(String, String)> = conn
+        .query("SELECT a, HEX(b) FROM composite_prefix ORDER BY a")
+        .await?;
+    assert_eq!(
+        rows,
+        [
+            ("x".repeat(900), "FF0080".into()),
+            ("y".repeat(900), "FF0081".into())
+        ]
+    );
+    Ok(())
+}

@@ -226,7 +226,14 @@ their baseline rows can be updated or deleted, an adapter-level row snapshot.
 ### Cached tables
 
 `except_tables[table].cached = true` asks the daemon to remember the table's
-primary-key set during setup. End-of-test cleanup removes primary keys that were
+primary-key set during setup. MySQL selects columns marked `PRI` in `information_schema.columns`. Without
+an explicit primary key, this includes the non-null unique key MySQL marks
+as primary. MySQL reads prefix lengths from `information_schema.statistics` to build
+the temporary index. It retains the full key for comparison, including
+binary values that contain invalid UTF-8. A unique prefix index alone
+(such as `UNIQUE(id(50))` on a `TEXT` column) does not qualify.
+
+End-of-test cleanup removes primary keys that were
 not in that baseline. This preserves seed or fixture rows while deleting rows
 created by the test.
 

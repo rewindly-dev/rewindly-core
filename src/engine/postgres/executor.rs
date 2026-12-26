@@ -1289,6 +1289,7 @@ impl PostgresExecutor {
     /// Convert SqlValue to PostgreSQL literal for ARRAY construction
     fn sql_value_to_pg_literal(value: &SqlValue) -> String {
         match value {
+            SqlValue::Bytes(_) => unreachable!("PostgreSQL uses bytea text output"),
             SqlValue::Integer(i) => i.to_string(),
             SqlValue::UnsignedInteger(u) => u.to_string(),
             SqlValue::Text(s) => {
