@@ -215,11 +215,12 @@ mod tests {
             ("acquire", "", 1, StatusCode::SERVICE_UNAVAILABLE),
             ("destroy", "", 1, StatusCode::NO_CONTENT),
         ] {
-            assert_eq!(
-                request(path, key, size).await.unwrap().status(),
-                status,
-                "{path}"
-            );
+            let response =
+                tokio::time::timeout(std::time::Duration::from_secs(5), request(path, key, size))
+                    .await
+                    .unwrap_or_else(|_| panic!("{path} timed out"))
+                    .unwrap();
+            assert_eq!(response.status(), status, "{path}");
         }
     }
 

@@ -26,7 +26,12 @@ async fn expiry_drains_the_listener_and_quarantines_the_slot() {
         }),
         failed: false,
     }));
-    expire(slot.clone(), token, cancel.clone(), expires).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        expire(slot.clone(), token, cancel.clone(), expires),
+    )
+    .await
+    .expect("expired lease did not drain");
     let slot = slot.lock().await;
     assert!(cancel.is_cancelled() && slot.failed && slot.lease.is_none());
 }
@@ -103,6 +108,13 @@ impl TestPool {
         (client, server)
     }
 
+    async fn release(&self, lease: &Value) {
+        let release = self.action(lease, "release", StatusCode::NO_CONTENT);
+        tokio::time::timeout(Duration::from_secs(5), release)
+            .await
+            .expect("released lease did not drain");
+    }
+
     async fn run_test(&self, lease: &Value) {
         self.action(lease, "start", StatusCode::NO_CONTENT).await;
         self.state()
@@ -114,7 +126,7 @@ impl TestPool {
             end,
             json!({"restore_tables":["`posts`"],"restore_all_dependents":false})
         );
-        self.action(lease, "release", StatusCode::NO_CONTENT).await;
+        self.release(lease).await;
     }
 }
 
@@ -131,7 +143,7 @@ async fn slow_lease_operations_get_a_full_ttl_after_success() {
     pool.action(&lease, "end", StatusCode::OK).await;
     tokio::time::advance(TTL - Duration::from_secs(1)).await;
     state.sessions.on_disconnected("0");
-    pool.action(&lease, "release", StatusCode::NO_CONTENT).await;
+    pool.release(&lease).await;
 }
 
 #[tokio::test]
@@ -149,10 +161,18 @@ async fn lease_reuse_requires_a_new_connection_and_preserves_the_baseline() {
         .pk_cache
         .unwrap();
     assert!(baseline.contains_key("`posts`"));
+    // Poll the second acquire before releasing the only slot.
+    let waiting = pool.acquire();
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("acquired a slot still held by the first borrower"),
+        _ = std::future::ready(()) => {}
+    }
     pool.run_test(&first).await;
 
     assert_eq!(state.sessions.get_state("0"), Some(SessionState::Pending));
-    let next = pool.acquire().await;
+    let next = waiting.await;
     assert_eq!(next["setup"], false);
     let reused = state
         .sessions

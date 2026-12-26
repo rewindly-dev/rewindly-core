@@ -210,7 +210,17 @@ fn uuid(token: u8) -> Uuid {
 
 #[test]
 fn check_lease_handoff() {
-    let checker = Handoff.checker().spawn_bfs().join();
+    // A spinning expiry loop can prevent Tokio's paused clock from advancing.
+    // Bound the whole search even when a single transition never returns.
+    let (done, result) = std::sync::mpsc::channel();
+    let search = std::thread::spawn(move || {
+        let checker = Handoff.checker().spawn_bfs().join();
+        let _ = done.send(checker);
+    });
+    let checker = result
+        .recv_timeout(Duration::from_secs(10))
+        .expect("lease handoff search did not finish within 10 seconds");
+    search.join().unwrap();
     eprintln!(
         "{} generated, {} unique",
         checker.state_count(),
