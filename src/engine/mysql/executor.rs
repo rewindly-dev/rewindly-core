@@ -829,31 +829,46 @@ impl MySqlExecutor {
             )?;
             &transient
         };
+
+        Self::execute_cleanup_plan(conn, plan, connection_token).await?;
+
+        if cached.is_some() {
+            plan.installed_on.store(connection_token, Ordering::Relaxed);
+        } else {
+            conn.query_drop(&plan.drop_sql).await?;
+        }
+
+        debug!(
+            "Cleaned {table} (baseline: {} PKs)",
+            baseline.baseline_pks.len()
+        );
+        Ok(())
+    }
+
+    async fn execute_cleanup_plan(
+        conn: &mut Conn,
+        plan: &MySqlCleanupBatches,
+        connection_token: u64,
+    ) -> anyhow::Result<()> {
         let installed = plan.installed_on.load(Ordering::Relaxed) == connection_token;
         let queries = if installed {
             std::slice::from_ref(&plan.delete)
         } else {
             &plan.queries
         };
+
         for query in queries {
             let start = Instant::now();
             let result = conn.query_drop(query).await;
             bench::stats().record("db.mysql_cached_cleanup_request", start.elapsed());
+
             if let Err(error) = result {
                 plan.installed_on.store(0, Ordering::Relaxed);
                 conn.query_drop(&plan.drop_sql).await?;
                 return Err(error.into());
             }
         }
-        if cached.is_some() {
-            plan.installed_on.store(connection_token, Ordering::Relaxed);
-        } else {
-            conn.query_drop(&plan.drop_sql).await?;
-        }
-        debug!(
-            "Cleaned {table} (baseline: {} PKs)",
-            baseline.baseline_pks.len()
-        );
+
         Ok(())
     }
 
