@@ -372,6 +372,15 @@ pub trait WireProtocol: Send + Sync {
 
 #[async_trait]
 pub trait QueryExecutor: Send + Sync {
+    async fn table_aliases(
+        &self,
+        _url: &str,
+        _tables: &[String],
+        _path: Option<&str>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
     /// Delete all rows from the specified tables.
     async fn cleanup_tables(
         &self,

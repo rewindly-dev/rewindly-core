@@ -63,6 +63,7 @@ pub struct Session {
     /// Tables to exclude from cleanup or use PK caching
     /// Key: normalized table name, Value: configuration
     pub except_tables: HashMap<String, ExceptTableConfig>,
+    table_aliases: HashMap<String, String>,
     /// PK cache for tables with cached: true (built after setup)
     pub pk_cache: Option<Arc<PkCache>>,
     /// Whether setup has been completed (required before tests)
@@ -92,6 +93,7 @@ impl Session {
             cancel_token: None,
             search_path: params.search_path,
             except_tables: params.except_tables,
+            table_aliases: HashMap::new(),
             pk_cache: None,
             setup_completed: false,
             passthrough: params.passthrough,
@@ -379,6 +381,10 @@ impl SessionManager {
         if let Some(mut session) = self.sessions.get_mut(key) {
             if session.state == SessionState::Testing {
                 let table = table.into();
+                let table = match session.table_aliases.get(table.as_ref()) {
+                    Some(name) => Cow::Owned(name.clone()),
+                    None => table,
+                };
                 if let Some(config) = session.except_tables.get(table.as_ref()) {
                     if !config.cached {
                         return;
@@ -440,6 +446,7 @@ impl SessionManager {
         key: &str,
         revision: (Uuid, u64),
         exceptions: HashMap<String, ExceptTableConfig>,
+        aliases: HashMap<String, String>,
         cache: PkCache,
     ) -> Result<(), SessionError> {
         let mut session = self
@@ -450,6 +457,7 @@ impl SessionManager {
             return Err(SessionError::SetupConflict(key.to_owned()));
         }
         session.except_tables = exceptions;
+        session.table_aliases = aliases;
         session.pk_cache = (!cache.is_empty()).then(|| Arc::new(cache));
         session.setup_completed = true;
         session.revision += 1;

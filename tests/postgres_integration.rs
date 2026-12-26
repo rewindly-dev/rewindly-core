@@ -2745,6 +2745,95 @@ async fn combined_cleanup_reconnects_when_its_backend_is_terminated() {
 
 #[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
+async fn qualified_native_keys_and_truncate_targets() {
+    require_database();
+    let direct = connect_to_postgres(&postgres_host(), postgres_port())
+        .await
+        .unwrap();
+    direct.batch_execute("DROP TABLE IF EXISTS native_keys, other_keys;
+        DROP TYPE IF EXISTS rw_color;
+        CREATE TYPE rw_color AS ENUM ('red','blue');
+        CREATE TABLE native_keys (a date,b numeric,c bytea,d rw_color,PRIMARY KEY(a,b,c,d));
+        DROP SCHEMA IF EXISTS rw_shadow CASCADE;
+        CREATE SCHEMA rw_shadow;
+        CREATE TABLE rw_shadow.other_keys(id date PRIMARY KEY);
+        CREATE TABLE other_keys (id date PRIMARY KEY);
+        INSERT INTO native_keys VALUES ('2026-01-01',12345678901234567890.1234,decode('ff00','hex'),'red');
+        INSERT INTO other_keys VALUES ('2026-01-01')").await.unwrap();
+    let server = TestServer::start(14970).await;
+    let port = 14971;
+    server
+        .create_session_with_except_tables(
+            port,
+            postgres_port(),
+            serde_json::json!({"native_keys":{"cached":true},"other_keys":{"cached":true}}),
+        )
+        .await
+        .unwrap();
+    let proxy = connect_to_postgres("127.0.0.1", port).await.unwrap();
+    server.setup_session(port).await.unwrap();
+    server.start_test(port, "native keys").await.unwrap();
+    proxy
+        .execute(
+            "INSERT INTO public.native_keys VALUES ('2026-01-02',1,'b','blue')",
+            &[],
+        )
+        .await
+        .unwrap();
+    proxy
+        .batch_execute(
+            "INSERT INTO public.other_keys VALUES ('2026-01-02');
+        INSERT INTO rw_shadow.other_keys VALUES ('2026-01-03')",
+        )
+        .await
+        .unwrap();
+    server.end_test(port).await.unwrap();
+    let other = direct
+        .query_one("SELECT id::text FROM other_keys", &[])
+        .await
+        .unwrap();
+    assert_eq!(other.get::<_, String>(0), "2026-01-01");
+    assert!(direct
+        .query("SELECT * FROM rw_shadow.other_keys", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    let row = direct
+        .query_one("SELECT d::text FROM native_keys", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "red");
+    for prepared in [false, true] {
+        server.start_test(port, "truncate").await.unwrap();
+        let sql = "TRUNCATE public.native_keys, other_keys CASCADE";
+        if prepared {
+            proxy.execute(sql, &[]).await.unwrap();
+        } else {
+            proxy.batch_execute(sql).await.unwrap();
+        }
+        let result = server.end_test_response(port).await.unwrap();
+        for table in ["\"native_keys\"", "\"other_keys\""] {
+            assert!(
+                result["restore_tables"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(table)),
+                "{result}"
+            );
+        }
+        assert_eq!(result["restore_all_dependents"], true);
+    }
+    server.delete_session(port).await.unwrap();
+    direct
+        .batch_execute(
+            "DROP TABLE native_keys, other_keys; DROP TYPE rw_color; DROP SCHEMA rw_shadow CASCADE",
+        )
+        .await
+        .unwrap();
+}
+
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
+#[tokio::test]
 async fn tracks_copy_sql_execute_and_merge() {
     require_database();
     let direct = connect_to_postgres(&postgres_host(), postgres_port())

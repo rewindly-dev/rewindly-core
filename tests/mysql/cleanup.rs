@@ -252,6 +252,50 @@ async fn qualified_cached_table_matches_proxy_writes() -> anyhow::Result<()> {
 
 #[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
+async fn qualified_writes_preserve_native_keys() -> anyhow::Result<()> {
+    require_database();
+    let (mut direct, _, _) = fixture(
+        "DROP TABLE IF EXISTS native_keys;
+         CREATE TABLE native_keys (a DATE,b DECIMAL(24,4),c TINYINT,d ENUM('a','b'),e BINARY(16), PRIMARY KEY(a,b,c,d,e));
+         INSERT INTO native_keys VALUES ('2026-01-01',12345678901234567890.1234,-1,'a',X'FF00')"
+    ).await?;
+    let server = TestServer::start(14732).await;
+    let port = 14733;
+    server
+        .create_session_with_except_tables(
+            port,
+            mysql_port(),
+            serde_json::json!({"native_keys":{"cached":true}}),
+        )
+        .await
+        .unwrap();
+    let mut proxy = Conn::new(Opts::from_url(&connection_url("127.0.0.1", port))?).await?;
+    server.setup_session(port).await.unwrap();
+    server.start_test(port, "native keys").await.unwrap();
+    proxy
+        .exec_drop(
+            "INSERT INTO rewindly_test.native_keys VALUES ('2026-01-02',1,?,'b',X'FE')",
+            (2,),
+        )
+        .await?;
+    proxy
+        .query_drop("UPDATE rewindly_test.native_keys SET c=c")
+        .await?;
+    let result = server.end_test_response(port).await.unwrap();
+    assert_eq!(
+        result["restore_tables"],
+        serde_json::json!(["`native_keys`"])
+    );
+    assert_eq!(
+        direct.query::<i32, _>("SELECT c FROM native_keys").await?,
+        [-1]
+    );
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}
+
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
+#[tokio::test]
 async fn mysql_insert_forms_are_cleaned_independently() -> anyhow::Result<()> {
     require_database();
     let (mut direct, _, _) =

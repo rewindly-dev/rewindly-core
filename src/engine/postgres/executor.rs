@@ -668,6 +668,41 @@ impl PostgresExecutor {
 
 #[async_trait]
 impl QueryExecutor for PostgresExecutor {
+    async fn table_aliases(
+        &self,
+        url: &str,
+        tables: &[String],
+        path: Option<&str>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        if tables.is_empty() {
+            return Ok(vec![]);
+        }
+        let client = self.connect_and_setup(url, path).await?;
+        let rows = client
+            .query(
+                "SELECT input.name, n.nspname, c.relname, pg_table_is_visible(c.oid)
+            FROM unnest($1::text[]) AS input(name)
+            JOIN pg_class c ON c.oid = to_regclass(input.name)
+            JOIN pg_namespace n ON n.oid = c.relnamespace",
+                &[&tables],
+            )
+            .await?;
+        let mut aliases = Vec::new();
+        for row in rows {
+            let configured: String = row.get(0);
+            let schema = PostgresDialect.quote_single_identifier(row.get(1));
+            let table = PostgresDialect.quote_single_identifier(row.get(2));
+            let qualified = format!("{schema}.{table}");
+            if configured == table {
+                aliases.push((qualified, configured));
+            } else if row.get::<_, bool>(3) {
+                aliases.push((table, configured));
+            }
+        }
+        aliases.retain(|(alias, _)| !tables.contains(alias));
+        Ok(aliases)
+    }
+
     async fn cleanup_tables(
         &self,
         connection_url: &str,

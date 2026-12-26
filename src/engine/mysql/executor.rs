@@ -184,6 +184,40 @@ impl MySqlExecutor {
 
 #[async_trait]
 impl QueryExecutor for MySqlExecutor {
+    async fn table_aliases(
+        &self,
+        url: &str,
+        tables: &[String],
+        _path: Option<&str>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let opts = Opts::from_url(url)?;
+        let Some(database) = opts.db_name() else {
+            return Ok(Vec::new());
+        };
+        let prefix = format!("{}.", MySqlDialect.quote_single_identifier(database));
+        let mut aliases = Vec::new();
+        for name in tables {
+            let alias = if let Some(short) = name.strip_prefix(&prefix) {
+                short.to_owned()
+            } else if crate::sql_parser::parse_raw_table_name(
+                name,
+                crate::sql_parser::QuoteStyle::Backtick,
+            )
+            .parts
+            .len()
+                == 1
+            {
+                format!("{prefix}{name}")
+            } else {
+                continue;
+            };
+            if !tables.contains(&alias) {
+                aliases.push((alias, name.clone()));
+            }
+        }
+        Ok(aliases)
+    }
+
     async fn cleanup_tables(
         &self,
         connection_url: &str,

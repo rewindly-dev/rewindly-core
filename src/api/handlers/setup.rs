@@ -51,6 +51,12 @@ pub async fn setup_session(
         .ok_or_else(|| ApiError::not_found(format!("Session not found: {key}")))??;
 
     exceptions.extend(overrides);
+    let names = exceptions.keys().cloned().collect::<Vec<_>>();
+    let aliases = state
+        .executor
+        .table_aliases(&url, &names, search_path.as_deref())
+        .await
+        .map_err(|error| ApiError::internal(format!("Failed to resolve table names: {error}")))?;
     let tables = exceptions
         .iter()
         .filter(|(_, config)| config.cached)
@@ -62,9 +68,13 @@ pub async fn setup_session(
         .await
         .map_err(|error| ApiError::internal(format!("Failed to cache table baselines: {error}")))?;
 
-    state
-        .sessions
-        .commit_setup(&key, revision, exceptions, cache)?;
+    state.sessions.commit_setup(
+        &key,
+        revision,
+        exceptions,
+        aliases.into_iter().collect(),
+        cache,
+    )?;
     info!("Setup completed for {}", key);
     Ok((StatusCode::NO_CONTENT, [(SETUP_HEADER, "1")]))
 }

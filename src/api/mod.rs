@@ -298,7 +298,13 @@ mod tests {
         assert_eq!(response.headers()[handlers::SETUP_HEADER], "1");
         assert!(state
             .sessions
-            .commit_setup("19990", revision, HashMap::new(), PkCache::default())
+            .commit_setup(
+                "19990",
+                revision,
+                HashMap::new(),
+                HashMap::new(),
+                PkCache::default()
+            )
             .is_err());
         assert_eq!(
             setup(r#"{"except_tables":[]}"#).await.unwrap().status(),
