@@ -166,6 +166,9 @@ impl DatabaseType {
         upstream: &str,
         database: &str,
     ) -> String {
+        let user = url_component(user);
+        let password = url_component(password);
+        let database = url_component(database);
         match self {
             DatabaseType::MySQL => {
                 format!("mysql://{}:{}@{}/{}", user, password, upstream, database)
@@ -176,6 +179,31 @@ impl DatabaseType {
             ),
         }
     }
+}
+
+fn url_component(value: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            write!(encoded, "%{byte:02X}").unwrap();
+        }
+    }
+    encoded
+}
+
+#[test]
+fn credentials_round_trip_through_both_drivers() {
+    let password = "p@ss/w#rd%:&+ あ";
+    let url = |engine: DatabaseType| engine.connection_url("user", password, "localhost", "test");
+    let mysql = mysql_async::Opts::from_url(&url(DatabaseType::MySQL)).unwrap();
+    assert_eq!(mysql.pass(), Some(password));
+    let pg = url(DatabaseType::PostgreSQL)
+        .parse::<tokio_postgres::Config>()
+        .unwrap();
+    assert_eq!(pg.get_password(), Some(password.as_bytes()));
 }
 
 #[derive(Debug)]
