@@ -33,15 +33,6 @@ jobs:
           components: clippy
       - run: cargo clippy --locked -- -D warnings
 
-  fmt:
-    runs-on: ubuntu-slim
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
   complexity:
     runs-on: ubuntu-24.04
     permissions:
@@ -58,6 +49,15 @@ jobs:
           gh release verify-asset "$CCCC_VERSION" "$RUNNER_TEMP/$archive" --repo moznion/cccc
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/cccc" src tests examples build.rs --lang rust --max-cyclomatic 15 --format simple --violations
+
+  fmt:
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
 
   test:
     runs-on: ubuntu-24.04
@@ -148,14 +148,6 @@ jobs:
         uses: k1LoW/octocov-action@v1.5.2
         with:
           version: v0.83.5
-
-  test-sqlite:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
-      - name: Run SQLite integration tests
-        run: cargo test --locked --test sqlite_integration
 
   test-mysql:
     needs: test
@@ -299,3 +291,11 @@ jobs:
           ./target/debug/rewindlyd --db-type postgres &
           until curl -s http://localhost:13000/healthz > /dev/null 2>&1; do sleep 0.1; done
           runn run runbooks/common/*.yml runbooks/postgres/*.yml --verbose
+
+  test-sqlite:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - name: Run SQLite integration tests
+        run: cargo test --locked --test sqlite_integration

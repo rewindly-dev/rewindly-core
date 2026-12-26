@@ -6,31 +6,31 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-tokio = { version = "1", features = ["full", "signal"] }
-tokio-util = "0.7"
-bytes = "1.9"
-clap = { version = "4", features = ["derive"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sqlparser = "0.64"
 anyhow = "1"
 async-trait = "0.1"
-mysql_async = "0.37"
-tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
-uuid = { version = "1", features = ["v4"] }
 axum = "0.8"
+bytes = "1.9"
+clap = { version = "4", features = ["derive"] }
+dashmap = "6"
+mysql_async = "0.37"
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
-dashmap = "6"
-rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+sqlparser = "0.64"
 tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full", "signal"] }
+tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
 reqwest = { version = "0.13", features = ["json"] }
-tower = { version = "0.5", features = ["util"] }
 stateright = "0.31.0"
+tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 lto = "thin"
