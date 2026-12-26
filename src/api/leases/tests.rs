@@ -7,6 +7,43 @@ use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tower::ServiceExt;
 
+async fn registry_with_slot(slot: Arc<Mutex<Slot>>) -> Registry {
+    let reg = Registry::default();
+    let spec = serde_json::from_value(json!({
+        "size":1, "engine":"mysql", "database":"demo", "upstream":"localhost:3306",
+        "user":"test", "password":""
+    }))
+    .unwrap();
+
+    register_pool(&reg, "demo", &lease_test_state(Duration::ZERO), &spec)
+        .await
+        .unwrap_or_else(|_| panic!("invalid test pool"));
+
+    reg.lock().await.get_mut("demo").unwrap().slots.push(slot);
+    reg
+}
+
+#[tokio::test]
+async fn shutdown_rejects_a_locked_slot_even_before_the_lease_is_installed() {
+    let slot = Arc::new(Mutex::new(Slot::default()));
+    let reg = registry_with_slot(slot.clone()).await;
+    let spec = reg.lock().await["demo"].spec.clone();
+
+    let reservation = slot.lock().await;
+    let close = begin_pool_shutdown(&reg, "demo", &spec);
+    let result = tokio::time::timeout(Duration::from_secs(1), close)
+        .await
+        .expect("shutdown waited for the slot lock");
+    assert!(result.is_err());
+
+    drop(reservation);
+    assert!(matches!(
+        begin_pool_shutdown(&reg, "demo", &spec).await,
+        Ok(Some(_))
+    ));
+    assert!(begin_pool_shutdown(&reg, "demo", &spec).await.is_err());
+}
+
 #[tokio::test]
 async fn expiry_drains_the_listener_and_quarantines_the_slot() {
     let token = Uuid::new_v4();
@@ -60,10 +97,12 @@ impl TestPool {
             .header("rewindly-lease", token)
             .body(Body::from(body.to_string()))
             .unwrap();
+
         let response = self.router.clone().oneshot(request).await.unwrap();
         let actual = response.status();
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         assert_eq!(actual, status, "{path}: {bytes:?}");
+
         if bytes.is_empty() {
             Value::Null
         } else {
@@ -115,6 +154,25 @@ impl TestPool {
             .expect("released lease did not drain");
     }
 
+    async fn handoff(&self, first: &Value) -> Value {
+        // Poll the second acquire before releasing the only slot.
+        let waiting = self.acquire();
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("acquired a slot still held by the first borrower"),
+            _ = std::future::ready(()) => {}
+        }
+
+        self.run_test(first).await;
+
+        assert_eq!(
+            self.state().await.sessions.get_state("0"),
+            Some(SessionState::Pending)
+        );
+        waiting.await
+    }
+
     async fn run_test(&self, lease: &Value) {
         self.action(lease, "start", StatusCode::NO_CONTENT).await;
         self.state()
@@ -153,6 +211,7 @@ async fn lease_reuse_requires_a_new_connection_and_preserves_the_baseline() {
     assert_eq!(first["setup"], true);
     let _first_connection = pool.connect(&first).await;
     pool.action(&first, "setup", StatusCode::NO_CONTENT).await;
+
     let state = pool.state().await;
     let baseline = state
         .sessions
@@ -161,18 +220,8 @@ async fn lease_reuse_requires_a_new_connection_and_preserves_the_baseline() {
         .pk_cache
         .unwrap();
     assert!(baseline.contains_key("`posts`"));
-    // Poll the second acquire before releasing the only slot.
-    let waiting = pool.acquire();
-    tokio::pin!(waiting);
-    tokio::select! {
-        biased;
-        _ = &mut waiting => panic!("acquired a slot still held by the first borrower"),
-        _ = std::future::ready(()) => {}
-    }
-    pool.run_test(&first).await;
 
-    assert_eq!(state.sessions.get_state("0"), Some(SessionState::Pending));
-    let next = waiting.await;
+    let next = pool.handoff(&first).await;
     assert_eq!(next["setup"], false);
     let reused = state
         .sessions
@@ -182,6 +231,7 @@ async fn lease_reuse_requires_a_new_connection_and_preserves_the_baseline() {
         .unwrap();
     assert!(Arc::ptr_eq(&baseline, &reused));
     assert_ne!(first["token"], next["token"]);
+
     pool.action(&first, "renew", StatusCode::PRECONDITION_FAILED)
         .await;
     let error = pool

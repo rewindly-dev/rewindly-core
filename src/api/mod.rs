@@ -207,6 +207,7 @@ mod tests {
                     .unwrap(),
             )
         };
+
         let response = request("acquire", "", 1).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
@@ -214,9 +215,11 @@ mod tests {
         assert_eq!(lease["database"], "test_0");
         assert_eq!(lease["setup"], true);
         let token = lease["token"].as_str().unwrap();
+
         for (path, key, size, status) in [
             ("acquire", "", 1, StatusCode::CONFLICT),
             ("acquire", "", 2, StatusCode::BAD_REQUEST),
+            ("destroy", "", 2, StatusCode::BAD_REQUEST),
             ("destroy", "", 1, StatusCode::CONFLICT),
             ("0/renew", token, 1, StatusCode::NO_CONTENT),
             ("0/discard", "", 1, StatusCode::PRECONDITION_FAILED),
@@ -224,6 +227,7 @@ mod tests {
             ("0/discard", token, 1, StatusCode::NO_CONTENT),
             ("0/renew", token, 1, StatusCode::PRECONDITION_FAILED),
             ("acquire", "", 1, StatusCode::SERVICE_UNAVAILABLE),
+            ("destroy", "", 1, StatusCode::NO_CONTENT),
             ("destroy", "", 1, StatusCode::NO_CONTENT),
         ] {
             let response =
