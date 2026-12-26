@@ -242,37 +242,95 @@ async fn create(
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<CreateSessionResponse>), ApiError> {
     blocking(move || {
-        if request.passthrough || request.except_tables.as_ref().is_some_and(|t| !t.is_empty())
-            || request.upstream.is_some() || request.search_path.is_some()
-            || request.user.as_ref().is_some_and(|s| !s.is_empty())
-            || request.password.as_ref().is_some_and(|s| !s.is_empty()) {
-            return Err(bad_request("SQLite snapshots do not support upstream, credentials, search_path, except_tables or passthrough"));
-        }
-        let path = PathBuf::from(request.database.unwrap_or_default());
-        if !path.is_absolute() {
-            return Err(bad_request("SQLite database must be an absolute path to an existing file; memory databases and URIs are unsupported"));
-        }
-        let path = path.canonicalize().map_err(|_| bad_request("SQLite database file does not exist"))?;
-        let file_identity = identity(&path)?;
-        // Opening and querying the schema validates the file without changing it.
-        let connection = open(&path)?;
-        connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get::<_, i64>(0))
-            .map_err(db_error)?;
-        drop(connection);
-        let mut registry = sessions.lock().map_err(db_error)?;
-        if registry.contains_key(&request.port) {
-            return Err(ApiError::conflict("SQLite session identifier is already in use"));
-        }
-        if registry.values().any(|entry| entry.database.path == path || entry.database.identity == file_identity) {
-            return Err(ApiError::conflict("SQLite database already belongs to a session; use a separate file per worker"));
-        }
-        let database = Arc::new(SnapshotDatabase { path, identity: file_identity });
-        registry.insert(request.port, Arc::new(SessionEntry {
-            database: Arc::clone(&database),
-            state: Mutex::new(SnapshotSession { database, baseline: None, test: None, closed: false }),
-        }));
-        Ok((StatusCode::CREATED, Json(CreateSessionResponse { port: request.port, state: SessionState::Connected })))
-    }).await
+        validate_snapshot_options(&request)?;
+        let database = validate_database(request.database.unwrap_or_default())?;
+        register_database(&sessions, request.port, database)?;
+
+        Ok((
+            StatusCode::CREATED,
+            Json(CreateSessionResponse {
+                port: request.port,
+                state: SessionState::Connected,
+            }),
+        ))
+    })
+    .await
+}
+
+fn validate_snapshot_options(request: &CreateSessionRequest) -> Result<(), ApiError> {
+    if request.passthrough
+        || request
+            .except_tables
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+        || request.upstream.is_some()
+        || request.search_path.is_some()
+        || request.user.as_ref().is_some_and(|s| !s.is_empty())
+        || request.password.as_ref().is_some_and(|s| !s.is_empty())
+    {
+        return Err(bad_request(
+            "SQLite snapshots do not support upstream, credentials, search_path, except_tables or passthrough",
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_database(filename: String) -> Result<SnapshotDatabase, ApiError> {
+    let path = PathBuf::from(filename);
+    if !path.is_absolute() {
+        return Err(bad_request(
+            "SQLite database must be an absolute path to an existing file; memory databases and URIs are unsupported",
+        ));
+    }
+
+    let path = path
+        .canonicalize()
+        .map_err(|_| bad_request("SQLite database file does not exist"))?;
+    let identity = identity(&path)?;
+
+    // Opening and querying the schema validates the file without changing it.
+    let connection = open(&path)?;
+    connection
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(db_error)?;
+
+    Ok(SnapshotDatabase { path, identity })
+}
+
+fn register_database(
+    sessions: &SharedSessions,
+    port: u16,
+    database: SnapshotDatabase,
+) -> Result<(), ApiError> {
+    let mut registry = sessions.lock().map_err(db_error)?;
+    if registry.contains_key(&port) {
+        return Err(ApiError::conflict(
+            "SQLite session identifier is already in use",
+        ));
+    }
+    if registry.values().any(|entry| {
+        entry.database.path == database.path || entry.database.identity == database.identity
+    }) {
+        return Err(ApiError::conflict(
+            "SQLite database already belongs to a session; use a separate file per worker",
+        ));
+    }
+
+    let database = Arc::new(database);
+    let entry = SessionEntry {
+        database: Arc::clone(&database),
+        state: Mutex::new(SnapshotSession {
+            database,
+            baseline: None,
+            test: None,
+            closed: false,
+        }),
+    };
+    registry.insert(port, Arc::new(entry));
+    Ok(())
 }
 
 async fn setup(

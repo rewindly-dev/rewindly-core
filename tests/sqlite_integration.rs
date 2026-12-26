@@ -42,6 +42,40 @@ impl Database {
         db
     }
 
+    fn write_from_two_connections(&self) {
+        let db = self.connect();
+        db.execute_batch(
+            "
+                BEGIN;
+                DELETE FROM parents WHERE id=1;
+                UPDATE parents SET name='updated' WHERE id=2;
+                INSERT INTO parents(name) VALUES ('committed');
+                SAVEPOINT inner_test;
+                INSERT INTO parents(name) VALUES ('savepoint rollback');
+                ROLLBACK TO inner_test;
+                RELEASE inner_test;
+                COMMIT;
+                BEGIN;
+                INSERT INTO parents(name) VALUES ('transaction rollback');
+                ROLLBACK;
+                CREATE TABLE test_only (id INTEGER PRIMARY KEY);
+            ",
+        )
+        .unwrap();
+
+        let other_connection = self.connect();
+        assert_eq!(
+            other_connection
+                .query_row("SELECT name FROM parents WHERE id=2", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "updated"
+        );
+        other_connection
+            .execute("INSERT INTO parents(name) VALUES ('second connection')", [])
+            .unwrap();
+    }
+
     fn assert_baseline(&self) {
         let db = self.connect();
         let rows: Vec<(i64, String, Option<Vec<u8>>)> = db
@@ -157,40 +191,11 @@ async fn restores_committed_writes_deletes_schema_blobs_and_sequences_in_both_jo
         let app = rewindlyd::sqlite::create_router();
         create(&app, &database, 16300).await;
         setup(&app, 16300).await;
+
         for _ in 0..2 {
             start(&app, 16300).await;
-            let db = database.connect();
-            db.execute_batch(
-                "
-                BEGIN;
-                DELETE FROM parents WHERE id=1;
-                UPDATE parents SET name='updated' WHERE id=2;
-                INSERT INTO parents(name) VALUES ('committed');
-                SAVEPOINT inner_test;
-                INSERT INTO parents(name) VALUES ('savepoint rollback');
-                ROLLBACK TO inner_test;
-                RELEASE inner_test;
-                COMMIT;
-                BEGIN;
-                INSERT INTO parents(name) VALUES ('transaction rollback');
-                ROLLBACK;
-                CREATE TABLE test_only (id INTEGER PRIMARY KEY);
-            ",
-            )
-            .unwrap();
-            let other_connection = database.connect();
-            assert_eq!(
-                other_connection
-                    .query_row("SELECT name FROM parents WHERE id=2", [], |r| r
-                        .get::<_, String>(0))
-                    .unwrap(),
-                "updated"
-            );
-            other_connection
-                .execute("INSERT INTO parents(name) VALUES ('second connection')", [])
-                .unwrap();
-            drop(other_connection);
-            drop(db);
+            database.write_from_two_connections();
+
             let result = expect(
                 &app,
                 "POST",
@@ -205,6 +210,7 @@ async fn restores_committed_writes_deletes_schema_blobs_and_sequences_in_both_jo
             );
             database.assert_baseline();
         }
+
         expect(
             &app,
             "DELETE",
@@ -259,6 +265,7 @@ async fn setup_captures_committed_wal_pages_without_copying_the_main_file_alone(
 async fn enforces_lifecycle_and_preserves_original_baseline() {
     let database = Database::new(false);
     let app = rewindlyd::sqlite::create_router();
+
     expect(&app, "GET", "/sessions/1", json!({}), StatusCode::NOT_FOUND).await;
     create(&app, &database, 1).await;
     expect(
@@ -277,6 +284,7 @@ async fn enforces_lifecycle_and_preserves_original_baseline() {
         StatusCode::CONFLICT,
     )
     .await;
+
     setup(&app, 1).await;
     expect(
         &app,
@@ -286,6 +294,7 @@ async fn enforces_lifecycle_and_preserves_original_baseline() {
         StatusCode::CONFLICT,
     )
     .await;
+
     start(&app, 1).await;
     expect(
         &app,
@@ -303,9 +312,11 @@ async fn enforces_lifecycle_and_preserves_original_baseline() {
         StatusCode::CONFLICT,
     )
     .await;
+
     let status = expect(&app, "GET", "/sessions/1", json!({}), StatusCode::OK).await;
     assert_eq!(status["state"], "testing");
     assert_eq!(status["connected_connections"], 0);
+
     database
         .connect()
         .execute("DELETE FROM parents", [])
@@ -319,6 +330,7 @@ async fn enforces_lifecycle_and_preserves_original_baseline() {
     )
     .await;
     database.assert_baseline();
+
     expect(&app, "GET", "/sessions/1", json!({}), StatusCode::NOT_FOUND).await;
     create(&app, &database, 1).await;
     expect(
@@ -373,6 +385,7 @@ async fn isolates_workers_and_rejects_shared_files_and_identifiers() {
     let one = Database::new(false);
     let two = Database::new(false);
     let app = rewindlyd::sqlite::create_router();
+
     create(&app, &one, 1).await;
     expect(
         &app,
@@ -390,9 +403,11 @@ async fn isolates_workers_and_rejects_shared_files_and_identifiers() {
         StatusCode::CONFLICT,
     )
     .await;
+
     create(&app, &two, 2).await;
     tokio::join!(setup(&app, 1), setup(&app, 2));
     tokio::join!(start(&app, 1), start(&app, 2));
+
     one.connect().execute("DELETE FROM parents", []).unwrap();
     two.connect()
         .execute("UPDATE parents SET name='worker two'", [])
@@ -413,6 +428,7 @@ async fn isolates_workers_and_rejects_shared_files_and_identifiers() {
             .unwrap(),
         "worker two"
     );
+
     // Compatibility endpoint is supported for SQLite too.
     expect(
         &app,
@@ -475,6 +491,7 @@ async fn rejects_symlink_and_hardlink_aliases_and_file_replacement() {
     let app = rewindlyd::sqlite::create_router();
     create(&app, &database, 1).await;
     setup(&app, 1).await;
+
     let alias = database.path.with_extension("alias");
     std::os::unix::fs::symlink(&database.path, &alias).unwrap();
     expect(
@@ -485,6 +502,7 @@ async fn rejects_symlink_and_hardlink_aliases_and_file_replacement() {
         StatusCode::CONFLICT,
     )
     .await;
+
     let hardlink = database.path.with_extension("hardlink");
     std::fs::hard_link(&database.path, &hardlink).unwrap();
     expect(
@@ -495,6 +513,7 @@ async fn rejects_symlink_and_hardlink_aliases_and_file_replacement() {
         StatusCode::CONFLICT,
     )
     .await;
+
     start(&app, 1).await;
     std::fs::rename(&database.path, database.path.with_extension("old")).unwrap();
     Connection::open(&database.path).unwrap();
