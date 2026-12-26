@@ -141,31 +141,23 @@ identifier shape itself caused the defect.
 
 ## Linux release builds
 
-The release workflow builds each GNU target on its native Ubuntu runner.
+The release workflow builds each GNU target on its native Ubuntu 24.04
+runner. Linux binaries use the system glibc and link zlib statically.
 To reproduce the build on Linux with a matching Rust host toolchain, run
 the following from the crate root.
 
 ```sh
 target="$(rustc -vV | sed -n 's/^host: //p')"
-RUSTFLAGS="-C target-feature=+crt-static" ZLIB_STATIC=1 \
-  cargo build --locked --release --target "$target" --bin rewindlyd
+LIBZ_SYS_STATIC=1 cargo build --locked --release --target "$target" --bin rewindlyd
 binary="target/$target/release/rewindlyd"
-readelf -W -l -d "$binary"
+readelf -W -d "$binary" | grep '(NEEDED)'
 "$binary" --version
 ```
 
-The explicit target keeps host build scripts and procedural macros separate
-from the static target. Before upload, the workflow checks for an ELF
-interpreter or shared library dependencies and runs the binary. Ordinary
-development builds keep the toolchain defaults.
-
-The linker can warn about `getaddrinfo` even when the executable has no
-dynamic dependencies. Modern glibc includes the
-[files and DNS services](https://sourceware.org/glibc/manual/2.43/html_node/Dynamic-Linker-Hardening.html).
-External Name Service Switch (NSS) modules can still require compatible
-shared libraries at runtime. For hosts that rely on those modules, use a
-resolvable DNS name, a suitable IP address, or a dynamically linked build
-on the target system.
+Before upload, the workflow checks that the binary requires `libc.so.6`,
+has no dynamic dependency on `libz.so`, and starts successfully. To check
+compatibility with an older distribution, inspect the required glibc symbol
+versions with `readelf -W --version-info "$binary"` and run the binary there.
 
 To check name resolution, run the binary in a minimal container with the
 normal device files and resolver configuration. Set the session upstream

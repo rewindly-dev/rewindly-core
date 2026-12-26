@@ -10,8 +10,8 @@ Use a dedicated test database for each concurrent worker.
 
 #### Distribution
 
-- Build [statically linked Linux binaries](docs/testing.md#linux-release-builds)
-  for x86_64 and ARM64.
+- Build [Linux binaries](docs/testing.md#linux-release-builds) for x86_64
+  and ARM64 with dynamically linked glibc and statically linked zlib.
 - Provide a native macOS binary for Apple Silicon (`rewindlyd-darwin-aarch64`).
 
 #### HTTP API
