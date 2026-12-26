@@ -2011,7 +2011,7 @@ async fn test_pk_cache_composite_primary_key() {
 
 /// Exercises the multi-table baseline path independently of any application
 /// schema. This covers search_path resolution, heterogeneous PK types,
-/// composite keys, and a cached table without a primary key in one setup call.
+/// composite keys, and retry after excluding a table without a primary key.
 #[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_bulk_pk_cache_handles_mixed_tables_and_search_path() {
@@ -2079,7 +2079,34 @@ async fn test_bulk_pk_cache_handles_mixed_tables_and_search_path() {
         .batch_execute(&format!(r#"SET search_path TO "{schema}", public"#))
         .await
         .unwrap();
-    server.setup_session(proxy_port).await.unwrap();
+    let error = server.setup_session(proxy_port).await.unwrap_err();
+    assert!(
+        error.contains("without_pk") && error.contains("no usable primary key"),
+        "{error}"
+    );
+    assert!(!error.contains("integer_items"));
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{http_port}/sessions/{proxy_port}/setup"
+        ))
+        .json(&serde_json::json!({"except_tables":{"without_pk":{"cached":false}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+
+    // A rejected replacement must leave the successful setup intact.
+    let rejected = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{http_port}/sessions/{proxy_port}/setup"
+        ))
+        .json(&serde_json::json!({"except_tables":{
+            "integer_items":{"cached":false}, "without_pk":{"cached":true}
+        }}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
     server
         .start_test(proxy_port, "mixed bulk baseline")
         .await

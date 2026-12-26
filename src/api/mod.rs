@@ -131,23 +131,22 @@ mod tests {
         ) -> anyhow::Result<Vec<PkColumnInfo>> {
             if let Some(delay) = self.lease_delay {
                 tokio::time::sleep(delay).await;
-                return Ok(vec![PkColumnInfo {
-                    name: "id".into(),
-                    data_type: "int".into(),
-                    column_type: None,
-                }]);
             }
-            Ok(vec![])
+            Ok(vec![PkColumnInfo {
+                name: "id".into(),
+                data_type: "int".into(),
+                column_type: None,
+            }])
         }
 
         async fn cache_table_baseline(
             &self,
             _connection_url: &str,
             _table: &str,
-            _pk_columns: &[PkColumnInfo],
+            pk_columns: &[PkColumnInfo],
             _search_path: Option<&str>,
         ) -> anyhow::Result<TableBaseline> {
-            Ok(TableBaseline::new(vec![], HashSet::new()))
+            Ok(TableBaseline::new(pk_columns.to_vec(), HashSet::new()))
         }
 
         async fn cleanup_with_pk_cache(

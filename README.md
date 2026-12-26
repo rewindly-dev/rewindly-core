@@ -157,6 +157,7 @@ rewindlyd --db-type <mysql|postgres|sqlite> [OPTIONS]
   with error 2061 even when cached logins succeed. RSA protects the password
   exchange only. Queries and results still travel in plaintext.
 - **Simple SQL patterns** — See "Tracked operations" above for what is and isn't detected
+- **Cached tables require a usable primary key (MySQL/PostgreSQL)** — Setup returns HTTP 400 with the affected table names if a key is missing. MySQL also accepts a unique key marked `PRI` by the server.
 - **Ordinary cleanup deletes all rows (MySQL/PostgreSQL)** — Seeded tables must opt into cached cleanup; restoring updated or deleted baseline rows additionally requires an integration-level full-row snapshot (SQLite restores the entire database file from its baseline snapshot)
 - **Writes are only tracked during tests (MySQL/PostgreSQL)** — Writes after `POST /test/end` (e.g., from background jobs) will not be cleaned up
 - **Must end each test before starting the next** — Skipping `POST /test/end` causes the next `POST /test` to fail; always clean up in your teardown

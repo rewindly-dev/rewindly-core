@@ -24,7 +24,7 @@ pub async fn cleanup_combined(
     } else {
         pk_cache.ok_or_else(|| {
             ApiError::internal(format!(
-                "PK cache missing for tables {:?}. This indicates setup was not properly completed.",
+                "PK cache missing for tables {:?}. Check that each cached table has a usable primary key and setup succeeded.",
                 pk_tables
             ))
         })?

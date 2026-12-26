@@ -6,7 +6,7 @@ use std::{collections::HashMap, sync::Arc};
 use tracing::info;
 
 use crate::api::{ApiError, AppState};
-use crate::pk_cache::ExceptTableConfig;
+use crate::pk_cache::{ExceptTableConfig, PkCache};
 use crate::session::SessionState;
 
 pub(crate) const SETUP_HEADER: &str = "rewindly-setup-except-tables";
@@ -68,6 +68,7 @@ pub async fn setup_session(
         .await
         .map_err(|error| ApiError::internal(format!("Failed to cache table baselines: {error}")))?;
 
+    validate_cached_tables(&tables, &cache)?;
     state.sessions.commit_setup(
         &key,
         revision,
@@ -77,4 +78,27 @@ pub async fn setup_session(
     )?;
     info!("Setup completed for {}", key);
     Ok((StatusCode::NO_CONTENT, [(SETUP_HEADER, "1")]))
+}
+
+fn validate_cached_tables(tables: &[String], cache: &PkCache) -> Result<(), ApiError> {
+    let mut missing: Vec<_> = tables
+        .iter()
+        .filter(|table| {
+            cache
+                .get(*table)
+                .is_none_or(|baseline| baseline.pk_columns.is_empty())
+        })
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort_unstable();
+    Err(ApiError::new(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "Cached tables with no usable primary key: {}. Check the table names and primary keys before retrying setup.",
+            missing.join(", ")
+        ),
+    ))
 }

@@ -512,3 +512,58 @@ async fn composite_prefixes_follow_the_explicit_primary_index() -> anyhow::Resul
     );
     Ok(())
 }
+
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
+#[tokio::test]
+async fn setup_rejects_unique_prefix_until_primary_key_is_available() -> anyhow::Result<()> {
+    require_database();
+    let (mut direct, _, _) = fixture(
+        "DROP TABLE IF EXISTS prefix_only;
+         CREATE TABLE prefix_only (id TEXT NOT NULL, UNIQUE(id(50)));
+         INSERT INTO prefix_only VALUES ('seed')",
+    )
+    .await?;
+    let server = TestServer::start(14738).await;
+    let port = 14739;
+    server
+        .create_session_with_except_tables(
+            port,
+            mysql_port(),
+            serde_json::json!({"prefix_only":{"cached":true}}),
+        )
+        .await
+        .unwrap();
+    let mut proxy = Conn::new(Opts::from_url(&connection_url("127.0.0.1", port))?).await?;
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/sessions/{port}/setup",
+            server.http_port
+        ))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 400);
+    let error = response.text().await?;
+    assert!(
+        error.contains("prefix_only") && error.contains("no usable primary key"),
+        "{error}"
+    );
+    assert!(server.start_test(port, "invalid baseline").await.is_err());
+
+    direct
+        .query_drop("ALTER TABLE prefix_only ADD PRIMARY KEY(id(50))")
+        .await?;
+    server.setup_session(port).await.unwrap();
+    server.start_test(port, "fixed key").await.unwrap();
+    proxy
+        .query_drop("INSERT INTO prefix_only VALUES ('test')")
+        .await?;
+    server.end_test(port).await.unwrap();
+    assert_eq!(
+        direct
+            .query::<String, _>("SELECT id FROM prefix_only")
+            .await?,
+        ["seed"]
+    );
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}

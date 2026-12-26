@@ -237,6 +237,10 @@ the temporary index. It retains the full key for comparison, including
 binary values that contain invalid UTF-8. A unique prefix index alone
 (such as `UNIQUE(id(50))` on a `TEXT` column) does not qualify.
 
+Before publishing a new baseline, setup checks that every cached table
+has a key. A missing key rejects the entire setup with HTTP `400`.
+An empty table with a usable key has a valid empty baseline.
+
 End-of-test cleanup removes primary keys that were not in that baseline. This preserves seed or fixture rows while deleting rows
 created by the test.
 

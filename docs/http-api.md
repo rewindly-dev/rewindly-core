@@ -88,6 +88,12 @@ success. MySQL and PostgreSQL advertise this capability with
 `rewindly-setup-except-tables: 1` on `GET /healthz` and successful setup
 responses (SQLite uses snapshots and omits this header).
 
+MySQL and PostgreSQL return HTTP `400` and list the affected tables if
+any `cached: true` table lacks a usable primary key, even if it is empty.
+The session keeps its previous configuration and baseline. Correct the
+schema or table names and retry setup. Use `cached: false` only for
+tables that should be excluded from cleanup.
+
 MySQL and PostgreSQL return HTTP `409` if a test is active, if touched tables
 still await cleanup (including after a disconnect or failed cleanup), or if a
 test start, another setup, or session replacement races with baseline capture.
