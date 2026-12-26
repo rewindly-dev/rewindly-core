@@ -60,13 +60,10 @@ impl Model for Handoff {
             // Only distinguish full, almost expired and exactly expired.
             return Some(Held(owner, u64::from(remaining > 1)));
         }
+
         let expected = state.expected(action);
-        let runtime = Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        let actual = runtime.block_on(state.exercise(action));
+        let actual = state.run_transition(action);
+
         Some(if actual == expected {
             actual
         } else {
@@ -100,10 +97,21 @@ impl Worker {
         }
     }
 
+    fn run_transition(self, action: Action) -> Self {
+        let runtime = Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        runtime.block_on(self.exercise(action))
+    }
+
     async fn exercise(self, action: Action) -> Self {
         let now = Instant::now();
         let slot = Arc::new(Mutex::new(self.slot()));
         let reg = registry_with_slot(slot.clone()).await;
+
         match action {
             Reserve => return self.reserve(reg.lock().await.get_mut("demo").unwrap()),
             Request(token, request) => {
@@ -124,6 +132,7 @@ impl Worker {
             }
             Tick => unreachable!(),
         }
+
         let guard = slot.lock().await;
         self.observe(&guard, now)
     }
@@ -177,20 +186,6 @@ impl Worker {
     }
 }
 
-async fn registry_with_slot(slot: Arc<Mutex<Slot>>) -> Registry {
-    let reg = Registry::default();
-    let spec = serde_json::from_value(json!({
-        "size":1, "engine":"mysql", "database":"demo", "upstream":"localhost:3306",
-        "user":"test", "password":""
-    }))
-    .unwrap();
-    register_pool(&reg, "demo", &lease_test_state(Duration::ZERO), &spec)
-        .await
-        .unwrap_or_else(|_| panic!("invalid test pool"));
-    reg.lock().await.get_mut("demo").unwrap().slots.push(slot);
-    reg
-}
-
 async fn accepted(reg: Registry, token: u8, request: &str) -> bool {
     let mut headers = HeaderMap::new();
     headers.insert("rewindly-lease", uuid(token).to_string().parse().unwrap());
@@ -208,8 +203,7 @@ fn uuid(token: u8) -> Uuid {
     Uuid::from_u128(token.into())
 }
 
-#[test]
-fn check_lease_handoff() {
+fn run_handoff_search() -> impl Checker<Handoff> {
     // A spinning expiry loop can prevent Tokio's paused clock from advancing.
     // Bound the whole search even when a single transition never returns.
     let (done, result) = std::sync::mpsc::channel();
@@ -217,10 +211,17 @@ fn check_lease_handoff() {
         let checker = Handoff.checker().spawn_bfs().join();
         let _ = done.send(checker);
     });
+
     let checker = result
         .recv_timeout(Duration::from_secs(10))
         .expect("lease handoff search did not finish within 10 seconds");
     search.join().unwrap();
+    checker
+}
+
+#[test]
+fn check_lease_handoff() {
+    let checker = run_handoff_search();
     eprintln!(
         "{} generated, {} unique",
         checker.state_count(),
