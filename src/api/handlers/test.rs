@@ -100,6 +100,7 @@ fn prepare_cleanup(
                 {
                     return None;
                 }
+
                 let pk_cache = if tables_for_pk_cleanup.is_empty() {
                     None
                 } else {
@@ -110,12 +111,7 @@ fn prepare_cleanup(
                     tables_for_delete,
                     tables_for_pk_cleanup,
                     pk_cache,
-                    connection_url: state.db_type.connection_url(
-                        &session.user,
-                        &session.password,
-                        &session.upstream,
-                        &session.database,
-                    ),
+                    connection_url: state.connection_url(session),
                     search_path: session.search_path.clone(),
                     restore_tables: session.restore_tables.iter().cloned().collect(),
                     restore_all_dependents: session.restore_all_dependents,

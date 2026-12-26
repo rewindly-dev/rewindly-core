@@ -247,12 +247,7 @@ fn remove_session(
     };
 
     let (tables, pk_tables) = session.cleanup_tables();
-    let connection_url = state.db_type.connection_url(
-        &session.user,
-        &session.password,
-        &session.upstream,
-        &session.database,
-    );
+    let connection_url = state.connection_url(&session);
     info!("Removed session for port {}", port);
 
     Ok(RemovedSessionInfo {

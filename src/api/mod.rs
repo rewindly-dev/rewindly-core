@@ -14,7 +14,7 @@ use axum::{routing::get, routing::post, Router};
 use std::sync::Arc;
 
 use crate::engine::{DatabaseType, QueryExecutor, WireProtocol};
-use crate::session::SharedSessionManager;
+use crate::session::{Session, SharedSessionManager};
 
 /// Application state shared with handlers
 pub struct AppState {
@@ -22,6 +22,17 @@ pub struct AppState {
     pub protocol: Arc<dyn WireProtocol>,
     pub executor: Arc<dyn QueryExecutor>,
     pub db_type: DatabaseType,
+}
+
+impl AppState {
+    fn connection_url(&self, session: &Session) -> String {
+        self.db_type.connection_url(
+            &session.user,
+            &session.password,
+            &session.upstream,
+            &session.database,
+        )
+    }
 }
 
 /// Create the API router

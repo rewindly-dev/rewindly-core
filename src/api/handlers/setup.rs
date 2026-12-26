@@ -43,17 +43,13 @@ pub async fn setup_session(
             }
             Ok((
                 session.setup_revision(),
-                state.db_type.connection_url(
-                    &session.user,
-                    &session.password,
-                    &session.upstream,
-                    &session.database,
-                ),
+                state.connection_url(session),
                 session.search_path.clone(),
                 session.except_tables.clone(),
             ))
         })
         .ok_or_else(|| ApiError::not_found(format!("Session not found: {key}")))??;
+
     exceptions.extend(overrides);
     let tables = exceptions
         .iter()
