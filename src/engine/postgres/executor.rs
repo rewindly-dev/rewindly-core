@@ -624,7 +624,10 @@ impl PostgresExecutor {
                 )
                 SELECT requested.ordinality - 1,
                        attribute.attname,
-                       columns.data_type
+                       columns.data_type,
+                       -- A bare character or bit cast defaults to length one.
+                       -- Request the unbounded internal type for baseline arrays.
+                       pg_catalog.format_type(attribute.atttypid, -1)
                 FROM requested
                 JOIN pg_catalog.pg_class relation
                   ON relation.oid = requested.relation
@@ -656,7 +659,7 @@ impl PostgresExecutor {
             columns.push(PkColumnInfo {
                 name: row.get(1),
                 data_type: row.get(2),
-                column_type: None,
+                column_type: row.get(3),
             });
         }
         Ok(result)
@@ -781,82 +784,8 @@ impl QueryExecutor for PostgresExecutor {
     ) -> anyhow::Result<Vec<PkColumnInfo>> {
         let client = self.connect_and_setup(connection_url, search_path).await?;
 
-        let (schema, table_name) = Self::parse_table_name(table);
-
-        let rows = if let Some(schema_name) = schema {
-            client
-                .query(
-                    "SELECT kcu.column_name, c.data_type
-                     FROM information_schema.table_constraints tc
-                     JOIN information_schema.key_column_usage kcu
-                       ON tc.constraint_name = kcu.constraint_name
-                      AND tc.table_schema = kcu.table_schema
-                     JOIN information_schema.columns c
-                       ON c.table_schema = kcu.table_schema
-                      AND c.table_name = kcu.table_name
-                      AND c.column_name = kcu.column_name
-                     WHERE tc.constraint_type = 'PRIMARY KEY'
-                       AND tc.table_schema = $1
-                       AND tc.table_name = $2
-                     ORDER BY kcu.ordinal_position",
-                    &[&schema_name, &table_name],
-                )
-                .await?
-        } else {
-            // No schema specified - resolve schema first using search_path order
-            // This mimics PostgreSQL's unqualified table name resolution
-            client
-                .query(
-                    "WITH resolved_schema AS (
-                        SELECT s.schema_name
-                        FROM unnest(current_schemas(true)) WITH ORDINALITY AS s(schema_name, ord)
-                        JOIN information_schema.tables t
-                          ON t.table_schema = s.schema_name
-                         AND t.table_name = $1
-                         AND t.table_type = 'BASE TABLE'
-                        ORDER BY s.ord
-                        LIMIT 1
-                    )
-                    SELECT kcu.column_name, c.data_type
-                    FROM resolved_schema rs
-                    JOIN information_schema.table_constraints tc
-                      ON tc.table_schema = rs.schema_name
-                     AND tc.table_name = $1
-                     AND tc.constraint_type = 'PRIMARY KEY'
-                    JOIN information_schema.key_column_usage kcu
-                      ON tc.constraint_name = kcu.constraint_name
-                     AND tc.table_schema = kcu.table_schema
-                    JOIN information_schema.columns c
-                      ON c.table_schema = kcu.table_schema
-                     AND c.table_name = kcu.table_name
-                     AND c.column_name = kcu.column_name
-                    ORDER BY kcu.ordinal_position",
-                    &[&table_name],
-                )
-                .await?
-        };
-
-        let columns: Vec<PkColumnInfo> = rows
-            .iter()
-            .map(|row| PkColumnInfo {
-                name: row.get(0),
-                data_type: row.get(1),
-                column_type: None, // PostgreSQL doesn't need column_type like MySQL
-            })
-            .collect();
-
-        if columns.is_empty() {
-            warn!("Table {} has no primary key", table);
-        } else {
-            info!(
-                "Table {} has {} PK column(s): {:?}",
-                table,
-                columns.len(),
-                columns.iter().map(|c| &c.name).collect::<Vec<_>>()
-            );
-        }
-
-        Ok(columns)
+        let mut columns = Self::get_tables_pk_columns(&client, &[table.to_owned()]).await?;
+        Ok(columns.pop().unwrap_or_default())
     }
 
     async fn cache_table_baseline(
@@ -871,46 +800,12 @@ impl QueryExecutor for PostgresExecutor {
             return Ok(TableBaseline::new(vec![], HashSet::new()));
         }
 
-        let dialect = PostgresDialect;
         let client = self.connect_and_setup(connection_url, search_path).await?;
-
-        // Build SELECT query for PK columns
-        let pk_column_names: Vec<String> = pk_columns
-            .iter()
-            .map(|c| dialect.quote_single_identifier(&c.name))
-            .collect();
-        let select_query = format!("SELECT {} FROM {}", pk_column_names.join(", "), table);
-
-        let rows = client.query(&select_query as &str, &[]).await?;
-
-        let mut baseline_pks = HashSet::new();
-
-        for row in rows {
-            let pk_value = if pk_columns.len() == 1 {
-                // Single PK
-                let sql_value = Self::row_to_sql_value(&row, 0, &pk_columns[0].data_type)?;
-                PkValue::Single(sql_value)
-            } else {
-                // Composite PK
-                let values: Vec<SqlValue> = pk_columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, col)| Self::row_to_sql_value(&row, i, &col.data_type))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                PkValue::Composite(values)
-            };
-            baseline_pks.insert(pk_value);
-        }
-
-        info!(
-            "Cached {} baseline PKs for table {}",
-            baseline_pks.len(),
-            table
-        );
-
-        let mut baseline = TableBaseline::new(pk_columns.to_vec(), baseline_pks);
-        Self::cache_delete_statement(table, &mut baseline);
-        Ok(baseline)
+        let columns = [(table.to_owned(), pk_columns.to_vec())];
+        Self::read_baselines(&client, &columns)
+            .await?
+            .remove(table)
+            .ok_or_else(|| anyhow::anyhow!("Missing baseline for {table}"))
     }
 
     async fn cache_tables_baseline(
@@ -929,36 +824,7 @@ impl QueryExecutor for PostgresExecutor {
             return Ok(PkCache::new());
         }
 
-        let query = Self::baseline_union_query(&table_columns);
-        let rows = client.query(&query, &[]).await?;
-        let mut cache = table_columns
-            .iter()
-            .map(|(table, columns)| {
-                (
-                    table.clone(),
-                    TableBaseline::new(columns.clone(), HashSet::new()),
-                )
-            })
-            .collect::<PkCache>();
-
-        for row in rows {
-            let (table, pk) = Self::decode_baseline_row(&row, &table_columns)?;
-            cache
-                .get_mut(table)
-                .expect("baseline cache initialized for every table")
-                .baseline_pks
-                .insert(pk);
-        }
-
-        for (table, baseline) in &mut cache {
-            Self::cache_delete_statement(table, baseline);
-            info!(
-                "Cached {} baseline PKs for table {}",
-                baseline.baseline_pks.len(),
-                table
-            );
-        }
-        Ok(cache)
+        Self::read_baselines(&client, &table_columns).await
     }
 
     async fn cleanup_with_pk_cache(
@@ -1231,39 +1097,40 @@ impl PostgresExecutor {
         }
     }
 
-    /// Convert a row value to SqlValue based on data type
-    fn row_to_sql_value(
-        row: &tokio_postgres::Row,
-        index: usize,
-        data_type: &str,
-    ) -> anyhow::Result<SqlValue> {
-        match data_type.to_lowercase().as_str() {
-            "bigint" | "int8" => {
-                let v: i64 = row.get(index);
-                Ok(SqlValue::Integer(v))
-            }
-            "integer" | "int" | "int4" => {
-                let v: i32 = row.get(index);
-                Ok(SqlValue::Integer(v as i64))
-            }
-            "smallint" | "int2" => {
-                let v: i16 = row.get(index);
-                Ok(SqlValue::Integer(v as i64))
-            }
-            "uuid" => {
-                let v: uuid::Uuid = row.get(index);
-                Ok(SqlValue::Uuid(v.to_string()))
-            }
-            "text" | "character varying" | "varchar" => {
-                let v: String = row.get(index);
-                Ok(SqlValue::Text(v))
-            }
-            _ => {
-                // Try as text for unknown types
-                let v: String = row.try_get(index).unwrap_or_default();
-                Ok(SqlValue::Text(v))
-            }
+    async fn read_baselines(
+        client: &Client,
+        table_columns: &[(String, Vec<PkColumnInfo>)],
+    ) -> anyhow::Result<PkCache> {
+        let query = Self::baseline_union_query(table_columns);
+        let rows = client.query(&query, &[]).await?;
+        let mut cache = table_columns
+            .iter()
+            .map(|(table, columns)| {
+                (
+                    table.clone(),
+                    TableBaseline::new(columns.clone(), HashSet::new()),
+                )
+            })
+            .collect::<PkCache>();
+
+        for row in rows {
+            let (table, pk) = Self::decode_baseline_row(&row, table_columns)?;
+            cache
+                .get_mut(table)
+                .expect("baseline cache initialized for every table")
+                .baseline_pks
+                .insert(pk);
         }
+
+        for (table, baseline) in &mut cache {
+            Self::cache_delete_statement(table, baseline);
+            info!(
+                "Cached {} baseline PKs for table {}",
+                baseline.baseline_pks.len(),
+                table
+            );
+        }
+        Ok(cache)
     }
 
     /// Delete rows whose primary key is outside the baseline.
@@ -1310,6 +1177,13 @@ impl PostgresExecutor {
         }
     }
 
+    fn array_type(column: &PkColumnInfo) -> String {
+        match &column.column_type {
+            Some(name) => format!("{name}[]"),
+            None => Self::get_pg_type_cast(&column.data_type).to_owned(),
+        }
+    }
+
     fn pk_delete_sql(table: &str, baseline: &TableBaseline, dialect: &PostgresDialect) -> String {
         if baseline.pk_columns.len() == 1 {
             Self::single_pk_delete_sql(table, baseline, dialect)
@@ -1326,7 +1200,7 @@ impl PostgresExecutor {
     ) -> String {
         let pk_col = &baseline.pk_columns[0];
         let quoted_col = dialect.quote_single_identifier(&pk_col.name);
-        let type_cast = Self::get_pg_type_cast(&pk_col.data_type);
+        let type_cast = Self::array_type(pk_col);
 
         // Collect baseline values
         let values: Vec<String> = baseline
@@ -1374,7 +1248,7 @@ impl PostgresExecutor {
             .iter()
             .enumerate()
             .map(|(i, col)| {
-                let type_cast = Self::get_pg_type_cast(&col.data_type);
+                let type_cast = Self::array_type(col);
                 format!("ARRAY[{}]::{}", col_values[i].join(","), type_cast)
             })
             .collect();

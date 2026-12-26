@@ -2831,6 +2831,48 @@ mod pool;
 
 #[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
+async fn fixed_width_keys_preserve_every_seed() -> anyhow::Result<()> {
+    require_database();
+    let client = connect_to_postgres(&postgres_host(), postgres_port()).await?;
+    client
+        .batch_execute(
+            "DROP TABLE IF EXISTS char_keys,bit_keys,compound_keys;
+        CREATE TABLE char_keys(id char(3) PRIMARY KEY);
+        CREATE TABLE bit_keys(id bit(4) PRIMARY KEY);
+        CREATE TABLE compound_keys(id char(36),tenant int, PRIMARY KEY(id,tenant));
+        INSERT INTO char_keys VALUES ('ABC');
+        INSERT INTO bit_keys VALUES (B'1010');
+        INSERT INTO compound_keys VALUES ('12345678-1234-1234-1234-123456789012',1)",
+        )
+        .await?;
+    let server = TestServer::start(14975).await;
+    let port = 14976;
+    server.create_session_with_except_tables(port,postgres_port(),serde_json::json!({
+        "bit_keys":{"cached":true},"char_keys":{"cached":true},"compound_keys":{"cached":true}
+    })).await.unwrap();
+    let proxy = connect_to_postgres("127.0.0.1", port).await?;
+    server.setup_session(port).await.unwrap();
+    server.start_test(port, "fixed width").await.unwrap();
+    proxy
+        .batch_execute(
+            "INSERT INTO char_keys VALUES ('ABD');
+        INSERT INTO bit_keys VALUES (B'1011');
+        INSERT INTO compound_keys VALUES ('12345678-1234-1234-1234-123456789013',1)",
+        )
+        .await?;
+    server.end_test(port).await.unwrap();
+    let rows=client.query("SELECT id::text FROM char_keys UNION ALL SELECT id::text FROM bit_keys UNION ALL SELECT id::text FROM compound_keys ORDER BY 1",&[]).await?;
+    let keys: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(
+        keys,
+        ["1010", "12345678-1234-1234-1234-123456789012", "ABC"]
+    );
+    server.delete_session(port).await.unwrap();
+    Ok(())
+}
+
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
+#[tokio::test]
 async fn duplicate_sql_prepare_retains_original_insert() -> anyhow::Result<()> {
     require_database();
     let server = TestServer::start(14977).await;

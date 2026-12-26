@@ -27,7 +27,7 @@ pub struct PkColumnInfo {
     pub name: String,
     /// Data type (e.g., "bigint", "uuid", "varchar")
     pub data_type: String,
-    /// MySQL: full column type (e.g., "varchar(36)", "bigint unsigned")
+    /// PostgreSQL formatted type or MySQL full column type (e.g., "varchar(36)", "bigint unsigned")
     pub column_type: Option<String>,
 }
 
