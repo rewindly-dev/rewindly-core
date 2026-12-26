@@ -12,7 +12,28 @@ env:
   GIT_REVISION: ${{ github.sha }}
 
 jobs:
+  check-version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check release tag against Cargo.toml
+        shell: python
+        run: |
+          import os
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["package"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != f"v{version}":
+              raise SystemExit(f"::error::Expected tag v{version} from Cargo.toml, got {tag}")
+
   build:
+    needs: check-version
     strategy:
       matrix:
         include:
