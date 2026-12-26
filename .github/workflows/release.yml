@@ -57,25 +57,23 @@ jobs:
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
 
-      - name: Build [Linux]
+      - name: Build for glibc 2.17 [Linux]
         if: runner.os == 'Linux'
         env:
           LIBZ_SYS_STATIC: "1"
-        run: cargo build --locked --release --target ${{ matrix.target }} --bin rewindlyd
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          source "$RUNNER_TEMP/zigbuild/bin/activate"
+          python -m pip install --only-binary=:all: --require-hashes -r .github/scripts/linux-build-requirements.txt
+          cargo zigbuild --locked --release --target ${{ matrix.target }}.2.17 --bin rewindlyd
 
       - name: Verify glibc and zlib linkage [Linux]
         if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          deps=$(readelf -W -d "$BINARY")
-          if ! grep -Fq '[libc.so.6]' <<< "$deps"; then
-            echo "::error::Expected a dynamic dependency on glibc"
-            exit 1
-          fi
-          if grep -Fq '[libz.so' <<< "$deps"; then
-            echo "::error::Expected statically linked zlib"
-            exit 1
-          fi
+        run: bash .github/scripts/check-linux-linkage.sh "$BINARY"
+
+      - name: Test daemon on glibc 2.17 [Linux]
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/test-glibc-2.17.sh "$BINARY"
 
       - name: Build [macOS]
         if: runner.os == 'macOS'

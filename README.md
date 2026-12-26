@@ -38,7 +38,8 @@ On macOS, release binaries are available only for Apple Silicon.
 Install `rewindlyd-darwin-aarch64` as `rewindlyd` on your `PATH`.
 
 [Linux release binaries](docs/testing.md#linux-release-builds) for x86_64 and
-ARM64 use the system glibc and include zlib.
+ARM64 use the system glibc and include zlib. The published v0.1.0 binaries
+require glibc 2.34 or later. The current release workflow targets glibc 2.17.
 
 ```shell
 # MySQL

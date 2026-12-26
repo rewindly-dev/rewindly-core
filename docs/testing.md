@@ -141,23 +141,31 @@ identifier shape itself caused the defect.
 
 ## Linux release builds
 
-The release workflow builds each GNU target on its native Ubuntu 24.04
-runner. Linux binaries use the system glibc and link zlib statically.
-To reproduce the build on Linux with a matching Rust host toolchain, run
-the following from the crate root.
+The Linux release workflow runs on native Ubuntu 24.04 runners for x86_64
+and ARM64. It uses Zig to target glibc 2.17 and bundles zlib statically.
+The version suffix on the target is significant even on a native runner.
+A normal `cargo build` can link against newer symbols on the build host.
+
+To reproduce the release checks, use a Linux GNU Rust host toolchain, Python
+with venv, GNU binutils and Docker. Run from the crate root.
 
 ```sh
+python3 -m venv target/zigbuild
+. target/zigbuild/bin/activate
+python -m pip install --only-binary=:all: --require-hashes -r .github/scripts/linux-build-requirements.txt
 target="$(rustc -vV | sed -n 's/^host: //p')"
-LIBZ_SYS_STATIC=1 cargo build --locked --release --target "$target" --bin rewindlyd
+LIBZ_SYS_STATIC=1 cargo zigbuild --locked --release --target "$target.2.17" --bin rewindlyd
 binary="target/$target/release/rewindlyd"
-readelf -W -d "$binary" | grep '(NEEDED)'
+bash .github/scripts/check-linux-linkage.sh "$binary"
+bash .github/scripts/test-glibc-2.17.sh "$binary"
 "$binary" --version
 ```
 
-Before upload, the workflow checks that the binary requires `libc.so.6`,
-has no dynamic dependency on `libz.so`, and starts successfully. To check
-compatibility with an older distribution, inspect the required glibc symbol
-versions with `readelf -W --version-info "$binary"` and run the binary there.
+Before upload, the linkage check requires `libc.so.6`, rejects dynamic
+`libz.so` dependencies and checks the highest required glibc symbol version.
+The runtime check uses a digest-pinned CentOS 7 container with no external
+network access. It verifies the installed glibc version, starts the SQLite
+daemon, checks `/healthz` on loopback and waits for a clean shutdown.
 
 To check name resolution, run the binary in a minimal container with the
 normal device files and resolver configuration. Set the session upstream
