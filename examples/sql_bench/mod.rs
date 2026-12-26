@@ -35,6 +35,35 @@ struct Args {
     rows: u32,
 }
 
+impl Args {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.warmup.checked_add(self.iterations).is_some(),
+            "warmup and iterations overflow"
+        );
+        if let Some(candidate) = &self.candidate_control_plane {
+            ensure!(
+                candidate.trim_end_matches('/') != self.control_plane.trim_end_matches('/'),
+                "baseline and candidate must use different control planes"
+            );
+        }
+
+        Ok(())
+    }
+
+    fn variants(&self, round: u32) -> Vec<(&'static str, &str)> {
+        let mut variants = vec![("baseline", self.control_plane.as_str())];
+        if let Some(candidate) = &self.candidate_control_plane {
+            variants.push(("candidate", candidate.as_str()));
+        }
+        if round % 2 == 1 {
+            variants.reverse();
+        }
+
+        variants
+    }
+}
+
 #[derive(Serialize)]
 struct Sample {
     round: u32,
@@ -379,6 +408,26 @@ impl<D: Database> Trial<'_, D> {
         Ok(())
     }
 
+    async fn run_in_fresh_database(&mut self, admin: &mut D::Conn) -> Result<()> {
+        let database = self.database;
+        let variant = self.variant;
+        let round = self.round;
+
+        admin
+            .execute_sql(&format!("CREATE DATABASE {database}"))
+            .await?;
+        eprintln!("Round {} {variant}: {database}", round + 1);
+
+        let result = self.run().await;
+        let cleanup = admin
+            .execute_sql(&format!("DROP DATABASE {database}"))
+            .await;
+
+        result.with_context(|| format!("round {} {variant}, database {database}", round + 1))?;
+        cleanup.with_context(|| format!("drop benchmark database {database}"))?;
+        Ok(())
+    }
+
     async fn run(&mut self) -> Result<()> {
         let mut direct = self.db.connect(Some(self.database), None).await?;
         self.prepare_schema(&mut direct).await?;
@@ -475,19 +524,12 @@ fn elapsed_us(started: Instant) -> f64 {
 
 pub async fn run<D: Database>() -> Result<()> {
     let args = Args::parse();
-    ensure!(
-        args.warmup.checked_add(args.iterations).is_some(),
-        "warmup and iterations overflow"
-    );
-    if let Some(candidate) = &args.candidate_control_plane {
-        ensure!(
-            candidate.trim_end_matches('/') != args.control_plane.trim_end_matches('/'),
-            "baseline and candidate must use different control planes"
-        );
-    }
+    args.validate()?;
+
     let db = D::from_env()?;
     let mut admin = db.connect(None, None).await?;
     let version = D::version(&mut admin).await?;
+
     let http = Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(120))
@@ -498,20 +540,9 @@ pub async fn run<D: Database>() -> Result<()> {
     let mut samples = Vec::new();
 
     for round in 0..args.rounds {
-        let mut variants = vec![("baseline", args.control_plane.as_str())];
-        if let Some(candidate) = &args.candidate_control_plane {
-            variants.push(("candidate", candidate.as_str()));
-        }
-        if round % 2 == 1 {
-            variants.reverse();
-        }
-        for (variant, control_plane) in variants {
+        for (variant, control_plane) in args.variants(round) {
             let database = format!("rewindly_bench_{}", uuid::Uuid::new_v4().simple());
-            admin
-                .execute_sql(&format!("CREATE DATABASE {database}"))
-                .await?;
-            eprintln!("Round {} {variant}: {database}", round + 1);
-            let result = Trial {
+            Trial {
                 args: &args,
                 http: &http,
                 control_plane,
@@ -522,17 +553,12 @@ pub async fn run<D: Database>() -> Result<()> {
                 baseline: &baseline,
                 samples: &mut samples,
             }
-            .run()
-            .await;
-            let cleanup = admin
-                .execute_sql(&format!("DROP DATABASE {database}"))
-                .await;
-            result
-                .with_context(|| format!("round {} {variant}, database {database}", round + 1))?;
-            cleanup.with_context(|| format!("drop benchmark database {database}"))?;
+            .run_in_fresh_database(&mut admin)
+            .await?;
         }
     }
     admin.close().await?;
+
     serde_json::to_writer_pretty(
         std::io::stdout().lock(),
         &json!({
