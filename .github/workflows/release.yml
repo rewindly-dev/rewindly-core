@@ -60,19 +60,20 @@ jobs:
       - name: Build [Linux]
         if: runner.os == 'Linux'
         env:
-          # Keep static glibc linker warnings visible without failing the release.
-          CARGO_BUILD_WARNINGS: "warn"
-          RUSTFLAGS: "-C target-feature=+crt-static"
-          ZLIB_STATIC: "1"
+          LIBZ_SYS_STATIC: "1"
         run: cargo build --locked --release --target ${{ matrix.target }} --bin rewindlyd
 
-      - name: Verify static linking [Linux]
+      - name: Verify glibc and zlib linkage [Linux]
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          elf=$(readelf -W -l -d "$BINARY")
-          if grep -E 'INTERP|\(NEEDED\)' <<< "$elf"; then
-            echo "::error::Release binary requires a dynamic loader or shared library"
+          deps=$(readelf -W -d "$BINARY")
+          if ! grep -Fq '[libc.so.6]' <<< "$deps"; then
+            echo "::error::Expected a dynamic dependency on glibc"
+            exit 1
+          fi
+          if grep -Fq '[libz.so' <<< "$deps"; then
+            echo "::error::Expected statically linked zlib"
             exit 1
           fi
 
