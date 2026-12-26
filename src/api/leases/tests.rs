@@ -172,3 +172,5 @@ async fn lease_reuse_requires_a_new_connection_and_preserves_the_baseline() {
     let _next_connection = pool.connect(&next).await;
     pool.run_test(&next).await;
 }
+
+mod model;

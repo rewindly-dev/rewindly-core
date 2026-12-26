@@ -23,6 +23,14 @@ Core owns behavior that is independent of a language runtime or framework:
 
 These contracts belong in Rust unit or database integration tests.
 
+The Stateright test in [model.rs](../src/api/leases/tests/model.rs) checks
+one slot across two borrowers. Run it with
+`cargo test --locked --lib check_lease_handoff -- --nocapture` to see the
+state counts. It compares the real reservation, lease request and expiry
+code with the expected ownership rules at slot lock boundaries. It starts
+each lease in the restoration phase and uses a mock proxy task. Keep the
+socket and lifecycle tests for connection draining and work inside the lock.
+
 CI checks cyclomatic complexity for Rust functions in `src`, `tests`,
 `examples`, and `build.rs`. To run the same check locally:
 

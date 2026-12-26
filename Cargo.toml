@@ -30,6 +30,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 reqwest = { version = "0.13", features = ["json"] }
 tower = { version = "0.5", features = ["util"] }
+stateright = "0.31.0"
 
 [profile.release]
 lto = "thin"
