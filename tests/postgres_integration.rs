@@ -2578,22 +2578,7 @@ async fn assert_cleanup_baseline(client: &tokio_postgres::Client) {
     }
 }
 
-#[tokio::test]
-async fn test_combined_cleanup_orders_current_foreign_keys_and_preserves_cycle_fallback() {
-    if !should_run() {
-        eprintln!("Skipping FK ordering integration test (set REWINDLY_TEST_POSTGRES=1)");
-        return;
-    }
-    let client = connect_to_postgres(&postgres_host(), postgres_port())
-        .await
-        .unwrap();
-    let url = format!(
-        "host={} port={} user={} password={} dbname=rewindly_test",
-        postgres_host(),
-        postgres_port(),
-        postgres_user(),
-        postgres_password()
-    );
+async fn create_cleanup_order_schema(client: &tokio_postgres::Client) {
     client
         .batch_execute(
             r#"
@@ -2618,31 +2603,9 @@ async fn test_combined_cleanup_orders_current_foreign_keys_and_preserves_cycle_f
         )
         .await
         .unwrap();
-    use rewindlyd::pk_cache::{PkCache, PkColumnInfo, PkValue, SqlValue, TableBaseline};
-    let tables = vec![r#""a_parent""#.to_string(), r#""z_child""#.to_string()];
-    let baseline = TableBaseline::new(
-        vec![PkColumnInfo {
-            name: "id".into(),
-            data_type: "bigint".into(),
-            column_type: None,
-        }],
-        [PkValue::Single(SqlValue::Integer(1))]
-            .into_iter()
-            .collect(),
-    );
-    let cache: PkCache = tables
-        .iter()
-        .map(|name| (name.clone(), baseline.clone()))
-        .collect();
-    let executor = PostgresExecutor::default();
-    executor
-        .cleanup_tables_and_pk_cache(&url, &[], &tables, &cache, Some("cleanup_order_test"))
-        .await
-        .unwrap();
-    // Both row triggers must execute: falling back to disabled triggers would
-    // produce no audit events and would not prove the ordered fast path worked.
-    assert_eq!(cleanup_events(&client).await, ["z_child", "a_parent"]);
-    assert_cleanup_baseline(&client).await;
+}
+
+async fn reverse_cleanup_dependency(client: &tokio_postgres::Client) {
     client
         .batch_execute(
             r#"
@@ -2656,11 +2619,9 @@ async fn test_combined_cleanup_orders_current_foreign_keys_and_preserves_cycle_f
         )
         .await
         .unwrap();
-    executor
-        .cleanup_tables_and_pk_cache(&url, &[], &tables, &cache, Some("cleanup_order_test"))
-        .await
-        .unwrap();
-    assert_eq!(cleanup_events(&client).await, ["a_parent", "z_child"]);
+}
+
+async fn create_cleanup_cycle(client: &tokio_postgres::Client) {
     client
         .batch_execute(
             r#"
@@ -2674,6 +2635,82 @@ async fn test_combined_cleanup_orders_current_foreign_keys_and_preserves_cycle_f
         )
         .await
         .unwrap();
+}
+
+async fn assert_cleanup_triggers_enabled(client: &tokio_postgres::Client) {
+    let disabled: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+         JOIN pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname='cleanup_order_test' AND t.tgenabled <> 'O'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(disabled, 0);
+}
+
+fn cleanup_order_cache(tables: &[String]) -> rewindlyd::pk_cache::PkCache {
+    use rewindlyd::pk_cache::{PkColumnInfo, PkValue, SqlValue, TableBaseline};
+
+    let baseline = TableBaseline::new(
+        vec![PkColumnInfo {
+            name: "id".into(),
+            data_type: "bigint".into(),
+            column_type: None,
+        }],
+        [PkValue::Single(SqlValue::Integer(1))]
+            .into_iter()
+            .collect(),
+    );
+
+    tables
+        .iter()
+        .map(|name| (name.clone(), baseline.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_combined_cleanup_orders_current_foreign_keys_and_preserves_cycle_fallback() {
+    if !should_run() {
+        eprintln!("Skipping FK ordering integration test (set REWINDLY_TEST_POSTGRES=1)");
+        return;
+    }
+
+    let client = connect_to_postgres(&postgres_host(), postgres_port())
+        .await
+        .unwrap();
+    let url = format!(
+        "host={} port={} user={} password={} dbname=rewindly_test",
+        postgres_host(),
+        postgres_port(),
+        postgres_user(),
+        postgres_password()
+    );
+
+    create_cleanup_order_schema(&client).await;
+    let tables = vec![r#""a_parent""#.to_string(), r#""z_child""#.to_string()];
+    let cache = cleanup_order_cache(&tables);
+    let executor = PostgresExecutor::default();
+
+    executor
+        .cleanup_tables_and_pk_cache(&url, &[], &tables, &cache, Some("cleanup_order_test"))
+        .await
+        .unwrap();
+    // Both row triggers must execute: falling back to disabled triggers would
+    // produce no audit events and would not prove the ordered fast path worked.
+    assert_eq!(cleanup_events(&client).await, ["z_child", "a_parent"]);
+    assert_cleanup_baseline(&client).await;
+
+    reverse_cleanup_dependency(&client).await;
+    executor
+        .cleanup_tables_and_pk_cache(&url, &[], &tables, &cache, Some("cleanup_order_test"))
+        .await
+        .unwrap();
+    assert_eq!(cleanup_events(&client).await, ["a_parent", "z_child"]);
+
+    create_cleanup_cycle(&client).await;
     if let Ok(admin_url) = std::env::var("REWINDLY_TEST_POSTGRES_ADMIN_URL") {
         // The cycle requires disabling internal FK triggers, which needs a superuser.
         executor
@@ -2690,17 +2727,8 @@ async fn test_combined_cleanup_orders_current_foreign_keys_and_preserves_cycle_f
     } else {
         eprintln!("Skipping cyclic FK fallback (set REWINDLY_TEST_POSTGRES_ADMIN_URL)");
     }
-    let disabled: i64 = client
-        .query_one(
-            "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
-         JOIN pg_namespace n ON n.oid=c.relnamespace
-         WHERE n.nspname='cleanup_order_test' AND t.tgenabled <> 'O'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(disabled, 0);
+
+    assert_cleanup_triggers_enabled(&client).await;
     client
         .batch_execute("DROP SCHEMA cleanup_order_test CASCADE")
         .await

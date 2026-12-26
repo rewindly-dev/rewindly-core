@@ -76,6 +76,50 @@ fn is_foreign_key_violation(e: &tokio_postgres::Error) -> bool {
     })
 }
 
+// Keep the filtered targets for the separate cleanup fallback, even if the
+// second batch fails. A new connection starts with the original table lists.
+struct CleanupTargets<'a> {
+    ordinary: Cow<'a, [String]>,
+    cached: Cow<'a, [String]>,
+}
+
+impl CleanupTargets<'_> {
+    async fn execute(
+        &mut self,
+        client: &PostgresConnection,
+        cache: &PkCache,
+    ) -> anyhow::Result<()> {
+        match self.execute_batch(client, cache).await {
+            Err(error) if is_table_not_found(&error) => {
+                let ordinary =
+                    PostgresExecutor::retain_existing_tables(client, &self.ordinary).await?;
+                let cached = PostgresExecutor::retain_existing_tables(client, &self.cached).await?;
+                self.ordinary = Cow::Owned(ordinary);
+                self.cached = Cow::Owned(cached);
+
+                self.execute_batch(client, cache).await?;
+                Ok(())
+            }
+            result => result.map_err(Into::into),
+        }
+    }
+
+    async fn execute_batch(
+        &self,
+        client: &PostgresConnection,
+        cache: &PkCache,
+    ) -> Result<(), tokio_postgres::Error> {
+        PostgresExecutor::execute_combined_batch(
+            client,
+            &self.ordinary,
+            &self.cached,
+            cache,
+            &PostgresDialect,
+        )
+        .await
+    }
+}
+
 impl PostgresExecutor {
     fn cleanup_batch_sql(tables: &[String], dialect: &PostgresDialect) -> String {
         tables
@@ -231,6 +275,21 @@ impl PostgresExecutor {
     /// Connect to PostgreSQL and optionally set search_path
     fn connection_key(connection_url: &str, search_path: Option<&str>) -> String {
         format!("{}\0{}", connection_url, search_path.unwrap_or_default())
+    }
+
+    async fn replace_connection(
+        &self,
+        connection_url: &str,
+        search_path: Option<&str>,
+        failed: &Arc<PostgresConnection>,
+    ) -> anyhow::Result<Arc<PostgresConnection>> {
+        let key = Self::connection_key(connection_url, search_path);
+        self.clients
+            .lock()
+            .await
+            .retain(|cached_key, cached| cached_key != &key || !Arc::ptr_eq(cached, failed));
+
+        self.connect_and_setup(connection_url, search_path).await
     }
 
     async fn connect_and_setup(
@@ -980,43 +1039,19 @@ impl QueryExecutor for PostgresExecutor {
             return Ok(());
         }
 
-        let dialect = PostgresDialect;
         let batch_start = Instant::now();
         let mut client = self.connect_and_setup(connection_url, search_path).await?;
         let mut retried_connection = false;
+
         loop {
-            let mut remaining = None;
-            let result: anyhow::Result<()> = async {
-                match Self::execute_combined_batch(&client, tables, pk_tables, pk_cache, &dialect)
-                    .await
-                {
-                    Err(error) if is_table_not_found(&error) => {
-                        let existing_tables = Self::retain_existing_tables(&client, tables).await?;
-                        let existing_pk_tables =
-                            Self::retain_existing_tables(&client, pk_tables).await?;
-                        let result = Self::execute_combined_batch(
-                            &client,
-                            &existing_tables,
-                            &existing_pk_tables,
-                            pk_cache,
-                            &dialect,
-                        )
-                        .await;
-                        remaining = Some((existing_tables, existing_pk_tables));
-                        result.map_err(Into::into)
-                    }
-                    result => result.map_err(Into::into),
-                }
-            }
-            .await;
-            let (remaining_tables, remaining_pk_tables) = remaining
-                .as_ref()
-                .map_or((tables, pk_tables), |(ordinary, cached)| {
-                    (ordinary.as_slice(), cached.as_slice())
-                });
-            match result {
+            let mut targets = CleanupTargets {
+                ordinary: Cow::Borrowed(tables),
+                cached: Cow::Borrowed(pk_tables),
+            };
+
+            match targets.execute(&client, pk_cache).await {
                 Ok(()) => {
-                    for table in remaining_tables {
+                    for table in targets.ordinary.iter() {
                         TABLES_CLEANED.inc();
                         debug!("Deleted from {}", table);
                     }
@@ -1032,11 +1067,10 @@ impl QueryExecutor for PostgresExecutor {
                     if retried_connection {
                         return Err(error);
                     }
-                    let key = Self::connection_key(connection_url, search_path);
-                    self.clients.lock().await.retain(|cached_key, cached| {
-                        cached_key != &key || !Arc::ptr_eq(cached, &client)
-                    });
-                    client = self.connect_and_setup(connection_url, search_path).await?;
+
+                    client = self
+                        .replace_connection(connection_url, search_path, &client)
+                        .await?;
                     retried_connection = true;
                 }
                 Err(error) if error.is::<tokio_postgres::Error>() => {
@@ -1044,12 +1078,12 @@ impl QueryExecutor for PostgresExecutor {
                         "Combined cleanup batch failed, retrying cleanup classes separately: {}",
                         error
                     );
-                    self.cleanup_tables(connection_url, remaining_tables, search_path)
+                    self.cleanup_tables(connection_url, &targets.ordinary, search_path)
                         .await?;
                     return self
                         .cleanup_with_pk_cache(
                             connection_url,
-                            remaining_pk_tables,
+                            &targets.cached,
                             pk_cache,
                             search_path,
                         )
