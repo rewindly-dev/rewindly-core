@@ -24,6 +24,21 @@ const PACKET_HEADER_LEN: usize = 4;
 pub struct MySqlProtocol;
 
 impl MySqlProtocol {
+    // The tracking proxy reads plaintext packets. Do not advertise CLIENT_SSL
+    // on the initial protocol 10 greeting. Passthrough keeps the original bytes.
+    pub(crate) fn filter_greeting(frame: &mut [u8]) {
+        let Some([0, 10, payload @ ..]) = frame.get_mut(3..) else {
+            return;
+        };
+        let Some(end) = payload.iter().position(|&b| b == 0) else {
+            return;
+        };
+        // NUL, connection id, auth seed, filler, low capability byte.
+        if let Some(high) = payload.get_mut(end + 1 + 4 + 8 + 1 + 1) {
+            *high &= !0x08;
+        }
+    }
+
     pub(crate) fn buffered_frame_length(buffer: &[u8]) -> Option<usize> {
         let length = Self::payload_length(buffer.first_chunk::<PACKET_HEADER_LEN>()?);
         let size = PACKET_HEADER_LEN + length;
@@ -260,6 +275,15 @@ mod tests {
         assert!(protocol.has_complete_buffered_server_message(&packet));
         assert!(protocol.has_complete_buffered_server_message(&[0, 0, 0, 43]));
         assert!(!protocol.has_complete_buffered_server_message(&[0, 0, 1, 44]));
+    }
+
+    #[test]
+    fn tracking_greeting_clears_only_client_ssl() {
+        let mut packet = b"\x14\0\0\0\x0a8.4\0abcd12345678\0\xff\xff\x21".to_vec();
+        let mut expected = packet.clone();
+        expected[23] = 0xf7;
+        MySqlProtocol::filter_greeting(&mut packet);
+        assert_eq!(packet, expected);
     }
 
     #[test]

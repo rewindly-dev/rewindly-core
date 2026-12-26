@@ -143,6 +143,15 @@ rewindlyd --db-type <mysql|postgres|sqlite> [OPTIONS]
 
 ## Limitations
 
+- **MySQL TLS** — Tracking clears `CLIENT_SSL` in the greeting. With `PREFERRED`,
+  the client attempts a plaintext connection. Use tracking only on a trusted
+  test network. Passthrough preserves TLS negotiation and disables tracking.
+- **MySQL authentication** — With `caching_sha2_password`, an uncached login
+  over plaintext needs the server's RSA public key. Supply a trusted key to
+  the client or, in an isolated test environment, allow key retrieval with
+  `mysql --get-server-public-key`. Without the key, the first login can fail
+  with error 2061 even when cached logins succeed. RSA protects the password
+  exchange only. Queries and results still travel in plaintext.
 - **Simple SQL patterns** — See "Tracked operations" above for what is and isn't detected
 - **Ordinary cleanup deletes all rows (MySQL/PostgreSQL)** — Seeded tables must opt into cached cleanup; restoring updated or deleted baseline rows additionally requires an integration-level full-row snapshot (SQLite restores the entire database file from its baseline snapshot)
 - **Writes are only tracked during tests (MySQL/PostgreSQL)** — Writes after `POST /test/end` (e.g., from background jobs) will not be cleaned up

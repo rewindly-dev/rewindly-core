@@ -780,6 +780,7 @@ async fn handle_upstream_to_client(
     session_key: &str,
 ) -> anyhow::Result<()> {
     let built_in = protocol.built_in();
+    let mut greeting = matches!(built_in, Some(BuiltInWireProtocol::MySql));
     let mut batch = Vec::new();
     let mut frame = Vec::new();
     loop {
@@ -809,6 +810,10 @@ async fn handle_upstream_to_client(
             handle_prepare_response(message.intent(), &conn_state, session_key);
 
             frame = message.into_raw();
+            if greeting {
+                MySqlProtocol::filter_greeting(&mut frame);
+                greeting = false;
+            }
             if batch.is_empty() {
                 std::mem::swap(&mut batch, &mut frame);
             } else {
