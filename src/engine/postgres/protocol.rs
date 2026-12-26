@@ -189,79 +189,57 @@ impl PostgresProtocol {
         payload: &[u8],
         payload_offset: usize,
     ) -> ClientIntent {
-        let Some(msg_type) = msg_type else {
-            return ClientIntent::Other;
+        Self::decode_client_intent(msg_type, payload, payload_offset).unwrap_or(ClientIntent::Other)
+    }
+
+    fn decode_client_intent(
+        msg_type: Option<u8>,
+        payload: &[u8],
+        payload_offset: usize,
+    ) -> Option<ClientIntent> {
+        // Keep text as byte ranges in the original packet, excluding each terminator.
+        let mut cursor = 0;
+        let mut next_text = || {
+            let (text, consumed) = Self::read_cstring(&payload[cursor..])?;
+            let start = payload_offset + cursor;
+            cursor += consumed;
+            Some(start..start + text.len())
         };
 
-        match msg_type {
-            MSG_QUERY => {
-                if let Some((sql, _)) = Self::read_cstring(payload) {
-                    ClientIntent::Query {
-                        sql: MessageText::Raw(payload_offset..payload_offset + sql.len()),
-                    }
-                } else {
-                    ClientIntent::Other
-                }
-            }
+        match msg_type? {
+            MSG_QUERY => Some(ClientIntent::Query {
+                sql: MessageText::Raw(next_text()?),
+            }),
             MSG_PARSE => {
-                // Parse: [statement_name][null][query][null][param_count:2][...]
-                let Some((name, name_len)) = Self::read_cstring(payload) else {
-                    return ClientIntent::Other;
-                };
-                let Some((sql, _)) = Self::read_cstring(&payload[name_len..]) else {
-                    return ClientIntent::Other;
-                };
+                let name = next_text()?;
+                let sql = next_text()?;
                 if sql.is_empty() {
-                    return ClientIntent::Other;
+                    return None;
                 }
-                ClientIntent::Prepare {
-                    name: MessageText::Raw(payload_offset..payload_offset + name.len()),
-                    sql: MessageText::Raw(
-                        payload_offset + name_len..payload_offset + name_len + sql.len(),
-                    ),
-                }
+
+                Some(ClientIntent::Prepare {
+                    name: MessageText::Raw(name),
+                    sql: MessageText::Raw(sql),
+                })
             }
-            MSG_BIND => {
-                // Bind: [portal_name][null][statement_name][null][...]
-                let Some((portal, portal_len)) = Self::read_cstring(payload) else {
-                    return ClientIntent::Other;
-                };
-                let Some((statement, _)) = Self::read_cstring(&payload[portal_len..]) else {
-                    return ClientIntent::Other;
-                };
-                ClientIntent::Bind {
-                    portal: MessageText::Raw(payload_offset..payload_offset + portal.len()),
-                    statement: MessageText::Raw(
-                        payload_offset + portal_len..payload_offset + portal_len + statement.len(),
-                    ),
-                }
-            }
-            MSG_EXECUTE => {
-                // Execute: [portal_name][null][max_rows: 4]
-                if let Some((portal, _)) = Self::read_cstring(payload) {
-                    ClientIntent::Execute {
-                        id: MessageText::Raw(payload_offset..payload_offset + portal.len()),
-                    }
-                } else {
-                    ClientIntent::Other
-                }
-            }
+            MSG_BIND => Some(ClientIntent::Bind {
+                portal: MessageText::Raw(next_text()?),
+                statement: MessageText::Raw(next_text()?),
+            }),
+            MSG_EXECUTE => Some(ClientIntent::Execute {
+                id: MessageText::Raw(next_text()?),
+            }),
             MSG_CLOSE => {
-                // Close: ['S'|'P'][name][null]
-                if payload.len() < 2 {
-                    return ClientIntent::Other;
-                }
-                let close_type = payload[0];
-                let Some((name, _)) = Self::read_cstring(&payload[1..]) else {
-                    return ClientIntent::Other;
+                let (target, rest) = payload.split_first()?;
+                let (name, _) = Self::read_cstring(rest)?;
+                let target = match target {
+                    b'S' => CloseTarget::Statement(name.to_owned()),
+                    b'P' => CloseTarget::Portal(name.to_owned()),
+                    _ => return None,
                 };
-                match close_type {
-                    b'S' => ClientIntent::Close(CloseTarget::Statement(name.to_string())),
-                    b'P' => ClientIntent::Close(CloseTarget::Portal(name.to_string())),
-                    _ => ClientIntent::Other,
-                }
+                Some(ClientIntent::Close(target))
             }
-            _ => ClientIntent::Other,
+            _ => None,
         }
     }
 
