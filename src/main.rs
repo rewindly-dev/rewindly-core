@@ -1,3 +1,4 @@
+use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -51,7 +52,9 @@ async fn main() -> anyhow::Result<()> {
 
     let router = router_for(args.db_type);
 
-    let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
+    let listener = tokio::net::TcpListener::bind(&args.http_addr)
+        .await
+        .with_context(|| format!("Failed to bind HTTP listener at {}", args.http_addr))?;
     info!("HTTP API listening on {}", args.http_addr);
 
     let server = axum::serve(listener, router).into_future();

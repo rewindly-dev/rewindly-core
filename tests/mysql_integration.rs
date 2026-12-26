@@ -19,8 +19,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
-fn should_run() -> bool {
-    std::env::var("REWINDLY_TEST_MYSQL").is_ok()
+fn require_database() {
+    assert_eq!(
+        std::env::var("REWINDLY_TEST_MYSQL").as_deref(),
+        Ok("1"),
+        "set REWINDLY_TEST_MYSQL=1 for a disposable database"
+    );
 }
 
 fn mysql_host() -> String {
@@ -364,12 +368,10 @@ fn response_restores_table(response: &serde_json::Value, table: &str) -> bool {
         .any(|identifier| identifier.trim_matches('`').ends_with(table))
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_text_protocol_cleanup() {
-    if !should_run() {
-        eprintln!("Skipping test_text_protocol_cleanup (set REWINDLY_TEST_MYSQL=1 to run)");
-        return;
-    }
+    require_database();
 
     use mysql_async::prelude::*;
 
@@ -444,12 +446,10 @@ async fn test_text_protocol_cleanup() {
     proxy_pool.disconnect().await.unwrap();
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_binary_protocol_cleanup() {
-    if !should_run() {
-        eprintln!("Skipping test_binary_protocol_cleanup (set REWINDLY_TEST_MYSQL=1 to run)");
-        return;
-    }
+    require_database();
 
     use mysql_async::prelude::*;
 
@@ -614,12 +614,10 @@ async fn test_delete_session() {
     assert_eq!(err.0, 404);
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_mixed_prepare_types() {
-    if !should_run() {
-        eprintln!("Skipping test_mixed_prepare_types (set REWINDLY_TEST_MYSQL=1 to run)");
-        return;
-    }
+    require_database();
 
     use mysql_async::prelude::*;
 
@@ -699,12 +697,10 @@ async fn test_mixed_prepare_types() {
     proxy_pool.disconnect().await.unwrap();
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_dirty_state_prevents_new_test() {
-    if !should_run() {
-        eprintln!("Skipping test_dirty_state_prevents_new_test (set REWINDLY_TEST_MYSQL=1 to run)");
-        return;
-    }
+    require_database();
 
     use mysql_async::prelude::*;
 
@@ -830,12 +826,10 @@ async fn setup_uuid_pk_test_table(
 }
 
 /// Tests that PK caching preserves seed data while cleaning up test data.
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_pk_cache_preserves_seed_data() {
-    if !should_run() {
-        eprintln!("Skipping test_pk_cache_preserves_seed_data (set REWINDLY_TEST_MYSQL=1 to run)");
-        return;
-    }
+    require_database();
 
     use mysql_async::prelude::*;
 
@@ -963,12 +957,10 @@ async fn test_pk_cache_preserves_seed_data() {
 }
 
 /// Tests that multiple test runs can use the same seed data.
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_pk_cache_multiple_test_runs() {
-    if !should_run() {
-        eprintln!("Skipping test_pk_cache_multiple_test_runs (set REWINDLY_TEST_MYSQL=1 to run)");
-        return;
-    }
+    require_database();
 
     use mysql_async::prelude::*;
 
@@ -1080,12 +1072,10 @@ async fn test_pk_cache_multiple_test_runs() {
 }
 
 /// Tests PK caching with CHAR(36) UUID primary keys.
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_pk_cache_uuid_primary_key() {
-    if !should_run() {
-        eprintln!("Skipping test_pk_cache_uuid_primary_key (set REWINDLY_TEST_MYSQL=1 to run)");
-        return;
-    }
+    require_database();
 
     use mysql_async::prelude::*;
 
@@ -1199,14 +1189,12 @@ async fn test_pk_cache_uuid_primary_key() {
 
 /// Test that cleanup succeeds even when a table is dropped during the test
 /// This simulates the scenario where tests create temporary tables and drop them
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_cleanup_skips_dropped_tables() {
     use mysql_async::prelude::*;
 
-    if !should_run() {
-        eprintln!("Skipping test_cleanup_skips_dropped_tables (set REWINDLY_TEST_MYSQL=1 to run)");
-        return;
-    }
+    require_database();
 
     let mysql_upstream_port = mysql_port();
     let http_port = 14390;
@@ -1265,16 +1253,12 @@ async fn test_cleanup_skips_dropped_tables() {
     proxy_pool.disconnect().await.unwrap();
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_multiple_proxy_connections_share_tracking_and_cleanup() {
     use mysql_async::prelude::*;
 
-    if !should_run() {
-        eprintln!(
-            "Skipping test_multiple_proxy_connections_share_tracking_and_cleanup (set REWINDLY_TEST_MYSQL=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let mysql_upstream_port = mysql_port();
     let http_port = 14410;
@@ -1335,16 +1319,12 @@ async fn test_multiple_proxy_connections_share_tracking_and_cleanup() {
     server.delete_session(proxy_port).await.unwrap();
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_commit_and_rollback_use_real_database_transactions() {
     use mysql_async::prelude::*;
 
-    if !should_run() {
-        eprintln!(
-            "Skipping test_commit_and_rollback_use_real_database_transactions (set REWINDLY_TEST_MYSQL=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let upstream_port = mysql_port();
     let http_port = 14420;
@@ -1411,16 +1391,12 @@ async fn test_commit_and_rollback_use_real_database_transactions() {
     server.delete_session(proxy_port).await.unwrap();
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_cached_baseline_changes_are_reported_for_adapter_restoration() {
     use mysql_async::prelude::*;
 
-    if !should_run() {
-        eprintln!(
-            "Skipping test_cached_baseline_changes_are_reported_for_adapter_restoration (set REWINDLY_TEST_MYSQL=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let upstream_port = mysql_port();
     let http_port = 14430;
@@ -1492,12 +1468,10 @@ async fn test_cached_baseline_changes_are_reported_for_adapter_restoration() {
     server.delete_session(proxy_port).await.unwrap();
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn test_passthrough_mode() {
-    if !should_run() {
-        eprintln!("Skipping test_passthrough_mode (set REWINDLY_TEST_MYSQL=1 to run)");
-        return;
-    }
+    require_database();
 
     use mysql_async::prelude::*;
 
@@ -1591,11 +1565,10 @@ async fn test_passthrough_mode() {
         .unwrap();
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn ordinary_cleanup_batch_continues_after_a_dropped_table() {
-    if !should_run() {
-        return;
-    }
+    require_database();
     use mysql_async::prelude::Queryable;
     use rewindlyd::engine::{mysql::MySqlExecutor, QueryExecutor};
     let url = format!(

@@ -1,4 +1,4 @@
-use super::{mysql_host, mysql_password, mysql_port, mysql_user, should_run, TestServer};
+use super::{mysql_host, mysql_password, mysql_port, mysql_user, require_database, TestServer};
 use mysql_async::{prelude::Queryable, Conn, Opts};
 use rewindlyd::engine::{mysql::MySqlExecutor, QueryExecutor};
 
@@ -17,11 +17,10 @@ async fn fixture(sql: &str) -> anyhow::Result<(Conn, MySqlExecutor, String)> {
     Ok((conn, MySqlExecutor::default(), url))
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn composite_keys_preserve_only_exact_pairs() -> anyhow::Result<()> {
-    if !should_run() {
-        return Ok(());
-    }
+    require_database();
     let (mut conn, executor, url) = fixture(
         "DROP TABLE IF EXISTS memberships;
          CREATE TABLE memberships (team INT, code VARCHAR(16), PRIMARY KEY (team, code));
@@ -43,11 +42,10 @@ async fn composite_keys_preserve_only_exact_pairs() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn parent_first_cleanup_removes_both_sides_of_foreign_key() -> anyhow::Result<()> {
-    if !should_run() {
-        return Ok(());
-    }
+    require_database();
     let (mut conn, executor, url) = fixture(
         "DROP TABLE IF EXISTS fk_child; DROP TABLE IF EXISTS fk_parent;
          CREATE TABLE fk_parent (id INT PRIMARY KEY) ENGINE=InnoDB;
@@ -68,11 +66,10 @@ async fn parent_first_cleanup_removes_both_sides_of_foreign_key() -> anyhow::Res
     Ok(())
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn bulk_cleanup_reuses_distinct_baselines_across_tests() -> anyhow::Result<()> {
-    if !should_run() {
-        return Ok(());
-    }
+    require_database();
     let (mut conn, executor, url) = fixture(
         "DROP TABLE IF EXISTS bulk_a, bulk_b, bulk_ordinary;
          CREATE TABLE bulk_a (id INT PRIMARY KEY);
@@ -107,11 +104,10 @@ async fn bulk_cleanup_reuses_distinct_baselines_across_tests() -> anyhow::Result
     Ok(())
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn empty_baseline_deletes_all_new_rows() -> anyhow::Result<()> {
-    if !should_run() {
-        return Ok(());
-    }
+    require_database();
     let (mut conn, executor, url) =
         fixture("DROP TABLE IF EXISTS empty_seed; CREATE TABLE empty_seed (id INT PRIMARY KEY)")
             .await?;
@@ -132,11 +128,10 @@ async fn empty_baseline_deletes_all_new_rows() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn missing_primary_key_does_not_turn_into_an_empty_baseline() -> anyhow::Result<()> {
-    if !should_run() {
-        return Ok(());
-    }
+    require_database();
     let (mut conn, executor, url) = fixture(
         "DROP TABLE IF EXISTS no_key_seed; CREATE TABLE no_key_seed (id INT);
          INSERT INTO no_key_seed VALUES (1)",
@@ -156,11 +151,10 @@ async fn missing_primary_key_does_not_turn_into_an_empty_baseline() -> anyhow::R
     Ok(())
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn view_error_is_reported_and_later_tables_are_cleaned() -> anyhow::Result<()> {
-    if !should_run() {
-        return Ok(());
-    }
+    require_database();
     let (mut conn, executor, url) = fixture(
         "CREATE OR REPLACE VIEW cleanup_view AS SELECT 1 AS id;
          DROP TABLE IF EXISTS after_view; CREATE TABLE after_view (id INT);
@@ -183,11 +177,10 @@ async fn view_error_is_reported_and_later_tables_are_cleaned() -> anyhow::Result
     Ok(())
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn large_baseline_fits_small_client_packets() -> anyhow::Result<()> {
-    if !should_run() {
-        return Ok(());
-    }
+    require_database();
     let (mut conn, executor, url) = fixture(
         "DROP TABLE IF EXISTS packet_items; CREATE TABLE packet_items (id INT PRIMARY KEY);
          INSERT INTO packet_items WITH RECURSIVE ids(n) AS (
@@ -213,11 +206,10 @@ async fn large_baseline_fits_small_client_packets() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test_mysql), ignore = "set REWINDLY_TEST_MYSQL=1")]
 #[tokio::test]
 async fn qualified_cached_table_matches_proxy_writes() -> anyhow::Result<()> {
-    if !should_run() {
-        return Ok(());
-    }
+    require_database();
     let (mut direct, _, _) = fixture(
         "DROP TABLE IF EXISTS qualified_items; CREATE TABLE qualified_items (id INT PRIMARY KEY);
          INSERT INTO qualified_items VALUES (1)",

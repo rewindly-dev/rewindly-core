@@ -140,7 +140,10 @@ jobs:
           REWINDLY_TEST_POSTGRES: 1
           REWINDLY_TEST_POSTGRES_ADMIN_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rewindly_test"
         run: |
-          cargo llvm-cov --locked --lib \
+          test "$REWINDLY_TEST_MYSQL" = 1
+          test "$REWINDLY_TEST_POSTGRES" = 1
+          test -n "$REWINDLY_TEST_POSTGRES_ADMIN_URL"
+          cargo llvm-cov --locked --lib --bin rewindlyd --test daemon \
             --test sqlite_integration --test mysql_integration --test postgres_integration \
             --lcov --output-path lcov.info -- --test-threads=1
 
@@ -199,7 +202,7 @@ jobs:
           SQL
 
       - name: Run integration tests (MySQL ${{ matrix.mysql }})
-        run: cargo test --locked --test mysql_integration --verbose -- --test-threads=1
+        run: cargo test --locked --test mysql_integration --verbose -- --include-ignored --test-threads=1
         env:
           REWINDLY_TEST_MYSQL: 1
           REWINDLY_TEST_MYSQL_HOST: 127.0.0.1
@@ -271,9 +274,12 @@ jobs:
           SQL
 
       - name: Run integration tests (PostgreSQL ${{ matrix.postgres }})
-        run: cargo test --locked --test postgres_integration --verbose -- --test-threads=1
+        run: |
+          cargo test --locked --test postgres_integration --verbose -- --include-ignored --test-threads=1
+          cargo test --locked --lib fk_statement_is_lazy_reused_and_connection_scoped -- --ignored
         env:
           REWINDLY_TEST_POSTGRES: 1
+          REWINDLY_TEST_POSTGRES_URL: "postgresql://rewindly:rewindly@127.0.0.1:5432/rewindly_test"
           REWINDLY_TEST_POSTGRES_HOST: 127.0.0.1
           REWINDLY_TEST_POSTGRES_PORT: 5432
           REWINDLY_TEST_POSTGRES_USER: rewindly

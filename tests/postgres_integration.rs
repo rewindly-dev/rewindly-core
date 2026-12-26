@@ -23,8 +23,12 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tokio_postgres::NoTls;
 
-fn should_run() -> bool {
-    std::env::var("REWINDLY_TEST_POSTGRES").is_ok()
+fn require_database() {
+    assert_eq!(
+        std::env::var("REWINDLY_TEST_POSTGRES").as_deref(),
+        Ok("1"),
+        "set REWINDLY_TEST_POSTGRES=1 for a disposable database"
+    );
 }
 
 fn postgres_host() -> String {
@@ -444,12 +448,10 @@ fn response_restores_table(response: &serde_json::Value, table: &str) -> bool {
         .any(|identifier| identifier.trim_matches('"').ends_with(table))
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_simple_query_cleanup() {
-    if !should_run() {
-        eprintln!("Skipping test_simple_query_cleanup (set REWINDLY_TEST_POSTGRES=1 to run)");
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16000;
@@ -506,12 +508,10 @@ async fn test_simple_query_cleanup() {
     assert_eq!(count, 0, "Expected 0 rows after cleanup, got {}", count);
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_extended_query_cleanup() {
-    if !should_run() {
-        eprintln!("Skipping test_extended_query_cleanup (set REWINDLY_TEST_POSTGRES=1 to run)");
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16100;
@@ -568,14 +568,10 @@ async fn test_extended_query_cleanup() {
     assert_eq!(count, 0, "Expected 0 rows after cleanup, got {}", count);
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_case_insensitive_table_names() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_case_insensitive_table_names (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16200;
@@ -728,12 +724,10 @@ async fn test_delete_session() {
     assert_eq!(err.0, 404);
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_mixed_prepare_types() {
-    if !should_run() {
-        eprintln!("Skipping test_mixed_prepare_types (set REWINDLY_TEST_POSTGRES=1 to run)");
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16400;
@@ -796,14 +790,10 @@ async fn test_mixed_prepare_types() {
     assert_eq!(count, 0, "Expected 0 rows after cleanup, got {}", count);
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_dirty_state_prevents_new_test() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_dirty_state_prevents_new_test (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16340;
@@ -917,12 +907,10 @@ async fn test_gssenc_negotiation() {
     assert_eq!(response[0], b'N', "Expected 'N' response to GSSENC request");
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_ssl_then_startup_flow() {
-    if !should_run() {
-        eprintln!("Skipping test_ssl_then_startup_flow (set REWINDLY_TEST_POSTGRES=1 to run)");
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16520;
@@ -1021,14 +1009,10 @@ async fn count_public_schema_table_rows(
     Ok(row.get(0))
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_schema_qualified_table_cleanup() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_schema_qualified_table_cleanup (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16600;
@@ -1110,14 +1094,10 @@ async fn test_schema_qualified_table_cleanup() {
     );
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_schema_with_mixed_case_table() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_schema_with_mixed_case_table (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16610;
@@ -1216,14 +1196,10 @@ async fn test_schema_with_mixed_case_table() {
 /// Tests that search_path affects cleanup for unqualified table names.
 /// This simulates the Rails scenario where schema_search_path is set in database.yml
 /// and queries use unqualified table names.
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_search_path_affects_cleanup() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_search_path_affects_cleanup (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16620;
@@ -1370,14 +1346,10 @@ async fn test_search_path_affects_cleanup() {
 
 /// Negative test: cleanup fails when session lacks search_path but connection uses non-public schema.
 /// This demonstrates why the search_path parameter is necessary.
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_cleanup_fails_without_search_path() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_cleanup_fails_without_search_path (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16630;
@@ -1492,14 +1464,10 @@ async fn test_cleanup_fails_without_search_path() {
 }
 
 /// Tests search_path with quoted schema names (uppercase/special characters).
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_search_path_with_quoted_schema() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_search_path_with_quoted_schema (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16640;
@@ -1654,14 +1622,10 @@ async fn setup_pk_cache_test_table(
 
 /// Tests that PK caching preserves seed data while deleting test data.
 /// This is the core PK caching functionality.
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_pk_cache_preserves_seed_data() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_pk_cache_preserves_seed_data (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16700;
@@ -1770,14 +1734,10 @@ async fn test_pk_cache_preserves_seed_data() {
 }
 
 /// Tests that multiple test runs can use the same seed data.
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_pk_cache_multiple_test_runs() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_pk_cache_multiple_test_runs (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16710;
@@ -1867,12 +1827,10 @@ async fn test_pk_cache_multiple_test_runs() {
 }
 
 /// Tests UUID primary keys with PK caching.
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_pk_cache_uuid_primary_key() {
-    if !should_run() {
-        eprintln!("Skipping test_pk_cache_uuid_primary_key (set REWINDLY_TEST_POSTGRES=1 to run)");
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16720;
@@ -1963,14 +1921,10 @@ async fn test_pk_cache_uuid_primary_key() {
 }
 
 /// Tests PK caching with a composite primary key.
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_pk_cache_composite_primary_key() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_pk_cache_composite_primary_key (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16730;
@@ -2058,14 +2012,10 @@ async fn test_pk_cache_composite_primary_key() {
 /// Exercises the multi-table baseline path independently of any application
 /// schema. This covers search_path resolution, heterogeneous PK types,
 /// composite keys, and a cached table without a primary key in one setup call.
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_bulk_pk_cache_handles_mixed_tables_and_search_path() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_bulk_pk_cache_handles_mixed_tables_and_search_path (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16740;
@@ -2171,14 +2121,10 @@ async fn test_bulk_pk_cache_handles_mixed_tables_and_search_path() {
 
 /// Test that cleanup succeeds even when a table is dropped during the test
 /// This simulates the scenario where tests create temporary tables and drop them
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_cleanup_skips_dropped_tables() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_cleanup_skips_dropped_tables (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16590;
@@ -2276,14 +2222,10 @@ async fn test_cleanup_skips_dropped_tables() {
         .unwrap();
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_multiple_proxy_connections_share_tracking_and_cleanup() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_multiple_proxy_connections_share_tracking_and_cleanup (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16610;
@@ -2329,14 +2271,10 @@ async fn test_multiple_proxy_connections_share_tracking_and_cleanup() {
     server.delete_session(proxy_port).await.unwrap();
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_commit_and_rollback_use_real_database_transactions() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_commit_and_rollback_use_real_database_transactions (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let upstream_port = postgres_port();
     let http_port = 16620;
@@ -2379,14 +2317,10 @@ async fn test_commit_and_rollback_use_real_database_transactions() {
     server.delete_session(proxy_port).await.unwrap();
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_cached_baseline_changes_are_reported_for_adapter_restoration() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_cached_baseline_changes_are_reported_for_adapter_restoration (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let upstream_port = postgres_port();
     let http_port = 16630;
@@ -2440,14 +2374,10 @@ async fn test_cached_baseline_changes_are_reported_for_adapter_restoration() {
     server.delete_session(proxy_port).await.unwrap();
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_cleanup_reports_non_table_errors() {
-    if !should_run() {
-        eprintln!(
-            "Skipping test_cleanup_reports_non_table_errors (set REWINDLY_TEST_POSTGRES=1 to run)"
-        );
-        return;
-    }
+    require_database();
 
     let client = connect_to_postgres(&postgres_host(), postgres_port())
         .await
@@ -2484,12 +2414,10 @@ async fn test_cleanup_reports_non_table_errors() {
         .unwrap();
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_passthrough_mode() {
-    if !should_run() {
-        eprintln!("Skipping test_passthrough_mode (set REWINDLY_TEST_POSTGRES=1 to run)");
-        return;
-    }
+    require_database();
 
     let postgres_upstream_port = postgres_port();
     let http_port = 16700;
@@ -2671,12 +2599,10 @@ fn cleanup_order_cache(tables: &[String]) -> rewindlyd::pk_cache::PkCache {
         .collect()
 }
 
+#[cfg_attr(not(test_postgres), ignore = "set REWINDLY_TEST_POSTGRES=1")]
 #[tokio::test]
 async fn test_combined_cleanup_orders_current_foreign_keys_and_preserves_cycle_fallback() {
-    if !should_run() {
-        eprintln!("Skipping FK ordering integration test (set REWINDLY_TEST_POSTGRES=1)");
-        return;
-    }
+    require_database();
 
     let client = connect_to_postgres(&postgres_host(), postgres_port())
         .await
@@ -2736,13 +2662,13 @@ async fn test_combined_cleanup_orders_current_foreign_keys_and_preserves_cycle_f
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(all(test_postgres, test_postgres_admin)),
+    ignore = "requires REWINDLY_TEST_POSTGRES_ADMIN_URL"
+)]
 async fn combined_cleanup_reconnects_when_its_backend_is_terminated() {
-    if !should_run() {
-        return;
-    }
-    let Ok(admin_url) = std::env::var("REWINDLY_TEST_POSTGRES_ADMIN_URL") else {
-        return;
-    };
+    require_database();
+    let admin_url = std::env::var("REWINDLY_TEST_POSTGRES_ADMIN_URL").unwrap();
     let (mut admin, admin_connection) = tokio_postgres::connect(&admin_url, NoTls).await.unwrap();
     tokio::spawn(admin_connection);
     let client = connect_to_postgres(&postgres_host(), postgres_port())
@@ -2816,3 +2742,6 @@ async fn combined_cleanup_reconnects_when_its_backend_is_terminated() {
         .await
         .unwrap();
 }
+
+#[path = "postgres/pool.rs"]
+mod pool;

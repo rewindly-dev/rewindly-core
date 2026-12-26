@@ -105,21 +105,26 @@ driver and lifecycle hooks.
 
 ## Coverage
 
-The CI `test` job combines library tests and all three Rust integration
+The CI `test` job combines library tests, daemon process tests and the three database
 suites in one LCOV report for Octocov. It uses MySQL 9.7 and PostgreSQL 18.
 The separate database matrices check compatibility across versions.
 
 To reproduce the report, use **disposable** databases. The tests drop and
 recreate tables. Follow the `test` job in `.github/workflows/ci.yml` for
 service ports, databases and user grants. Both SQL suites require their
-enable flags or they return early. Run them serially because tests reuse
-database objects and proxy ports.
+enable flags set to `1`. Cargo marks database-dependent tests as ignored
+when disabled. CI checks the flags and runs the database matrices with
+`--include-ignored`. Run the suites serially because tests reuse database
+objects and proxy ports. The PostgreSQL admin URL also enables a two-slot
+pool test that creates and drops two disposable databases and checks a
+handoff to another process. The PostgreSQL matrix runs the connection-scoped
+FK statement test separately with `REWINDLY_TEST_POSTGRES_URL`.
 
 ```sh
 cargo build --locked
 REWINDLY_TEST_MYSQL=1 REWINDLY_TEST_POSTGRES=1 \
 REWINDLY_TEST_POSTGRES_ADMIN_URL=postgresql://postgres:postgres@127.0.0.1:5432/rewindly_test \
-  cargo llvm-cov --locked --lib \
+  cargo llvm-cov --locked --lib --bin rewindlyd --test daemon \
     --test sqlite_integration --test mysql_integration --test postgres_integration \
     --lcov --output-path lcov.info -- --test-threads=1
 ```

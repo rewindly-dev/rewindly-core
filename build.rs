@@ -1,6 +1,24 @@
 use std::process::Command;
 
 fn main() {
+    for backend in ["mysql", "postgres", "postgres_admin"] {
+        let key = match backend {
+            "postgres_admin" => "REWINDLY_TEST_POSTGRES_ADMIN_URL".to_owned(),
+            _ => format!("REWINDLY_TEST_{}", backend.to_uppercase()),
+        };
+        println!("cargo:rerun-if-env-changed={key}");
+        println!("cargo:rustc-check-cfg=cfg(test_{backend})");
+        if std::env::var(key).is_ok_and(|value| {
+            if backend == "postgres_admin" {
+                !value.is_empty()
+            } else {
+                value == "1"
+            }
+        }) {
+            println!("cargo:rustc-cfg=test_{backend}");
+        }
+    }
+
     // Tell Cargo to rerun this script if the git HEAD changes
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/index");
