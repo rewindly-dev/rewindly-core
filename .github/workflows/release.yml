@@ -37,14 +37,19 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            asset_name: rewindlyd-linux-x86_64
-            runner: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            asset_name: rewindlyd-darwin-aarch64
+            runner: macos-15
           - target: aarch64-unknown-linux-gnu
             asset_name: rewindlyd-linux-aarch64
             runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-gnu
+            asset_name: rewindlyd-linux-x86_64
+            runner: ubuntu-24.04
 
     runs-on: ${{ matrix.runner }}
+    env:
+      BINARY: target/${{ matrix.target }}/release/rewindlyd
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -52,7 +57,8 @@ jobs:
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
 
-      - name: Build with static glibc and zlib
+      - name: Build [Linux]
+        if: runner.os == 'Linux'
         env:
           # Keep static glibc linker warnings visible without failing the release.
           CARGO_BUILD_WARNINGS: "warn"
@@ -60,19 +66,41 @@ jobs:
           ZLIB_STATIC: "1"
         run: cargo build --locked --release --target ${{ matrix.target }} --bin rewindlyd
 
-      - name: Verify static linking and startup
+      - name: Verify static linking [Linux]
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          mv target/${{ matrix.target }}/release/rewindlyd ${{ matrix.asset_name }}
-          elf=$(readelf -W -l -d ${{ matrix.asset_name }})
+          elf=$(readelf -W -l -d "$BINARY")
           if grep -E 'INTERP|\(NEEDED\)' <<< "$elf"; then
             echo "::error::Release binary requires a dynamic loader or shared library"
             exit 1
           fi
-          ./${{ matrix.asset_name }} --version
+
+      - name: Build [macOS]
+        if: runner.os == 'macOS'
+        run: |
+          # Prefer system libraries over locally installed zlib and iconv.
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          cargo rustc --locked --release --target ${{ matrix.target }} --bin rewindlyd -- -L "native=$sdk/usr/lib"
+
+      - name: Verify native architecture and system libraries [macOS]
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          lipo "$BINARY" -verify_arch "$(uname -m)"
+          otool -L "$BINARY" | awk '
+            NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {
+              print "::error::Unexpected macOS dependency: " $0
+              exit 1
+            }'
+
+      - name: Verify startup and prepare release asset
+        run: |
+          "$BINARY" --version
+          mv "$BINARY" ${{ matrix.asset_name }}
 
       - name: Upload to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload ${{ github.event.release.tag_name }} ${{ matrix.asset_name }}
+          gh release upload "$GITHUB_REF_NAME" ${{ matrix.asset_name }}

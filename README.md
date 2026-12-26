@@ -34,6 +34,9 @@ PostgreSQL: proxy :15432  ───▶  PostgreSQL :5432
 
 ### 1) Run the daemon
 
+On macOS, release binaries are available only for Apple Silicon.
+Install `rewindlyd-darwin-aarch64` as `rewindlyd` on your `PATH`.
+
 Linux release binaries for x86_64 and ARM64 statically link glibc and zlib.
 For database hostnames, use standard DNS or `/etc/hosts`. If your network
 requires custom name services, see [Linux release builds](docs/testing.md#linux-release-builds).
