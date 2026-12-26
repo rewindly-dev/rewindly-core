@@ -190,5 +190,8 @@ quarantined databases before using them again.
 
 ## Health check
 
-`GET /healthz` returns `200 OK` with the body `ok`. MySQL and PostgreSQL
-also return `rewindly-setup-except-tables: 1` to advertise setup overrides.
+`GET /healthz` returns `200 OK` with the body `ok` and a
+`rewindly-db-type` header containing `mysql`, `postgres`, or `sqlite`.
+Check this value before reusing a daemon.
+
+MySQL and PostgreSQL also return `rewindly-setup-except-tables: 1` to advertise setup overrides.

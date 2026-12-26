@@ -134,6 +134,13 @@ pub enum DatabaseType {
 }
 
 impl DatabaseType {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::MySQL => "mysql",
+            Self::PostgreSQL => "postgres",
+        }
+    }
+
     pub fn default_port(&self) -> u16 {
         match self {
             DatabaseType::MySQL => 3306,

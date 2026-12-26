@@ -60,10 +60,7 @@ struct Spec {
 
 impl Spec {
     fn validate(&self, db_type: DatabaseType) -> Result<(), ApiError> {
-        let engine = match db_type {
-            DatabaseType::MySQL => "mysql",
-            DatabaseType::PostgreSQL => "postgres",
-        };
+        let engine = db_type.as_str();
 
         if self.size == 0
             || self.database.is_empty()

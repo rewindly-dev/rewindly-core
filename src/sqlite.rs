@@ -176,7 +176,10 @@ pub fn create_router() -> Router {
         .route("/sessions/{port}/setup", post(setup))
         .route("/sessions/{port}/test", post(start).delete(end))
         .route("/sessions/{port}/test/end", post(end))
-        .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/healthz",
+            get(|| async { ([(crate::api::DB_TYPE_HEADER, "sqlite")], "ok") }),
+        )
         .with_state(sessions)
 }
 

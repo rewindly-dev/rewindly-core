@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 (Unreleased)
+
+### Added
+
+- Check the database engine before reusing a daemon. [`GET /healthz`](docs/http-api.md#health-check)
+  now returns `mysql`, `postgres`, or `sqlite` in the `rewindly-db-type` response header.
+
 ## 0.1.0
 
 The first release of `rewindlyd` lets test runners prepare a database once

@@ -10,7 +10,7 @@ pub use types::{
     SessionStatusResponse, StartTestRequest, TestResource,
 };
 
-use axum::{routing::get, routing::post, Router};
+use axum::{extract::State, routing::get, routing::post, Router};
 use std::sync::Arc;
 
 use crate::engine::{DatabaseType, QueryExecutor, WireProtocol};
@@ -55,9 +55,16 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// GET /healthz - Health check
-async fn health_check() -> impl axum::response::IntoResponse {
-    ([(handlers::SETUP_HEADER, "1")], "ok")
+pub(crate) const DB_TYPE_HEADER: &str = "rewindly-db-type";
+
+async fn health_check(State(state): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
+    (
+        [
+            (DB_TYPE_HEADER, state.db_type.as_str()),
+            (handlers::SETUP_HEADER, "1"),
+        ],
+        "ok",
+    )
 }
 
 #[cfg(test)]
@@ -240,9 +247,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_proxy_routers_advertise_setup_exceptions() {
+    async fn health_reports_engine_and_setup_support() {
         let proxy = create_router(create_test_state(Arc::new(MockExecutor::new(false))));
-        for (router, advertised) in [(proxy, true), (crate::sqlite::create_router(), false)] {
+        let mut postgres = create_test_state(Arc::new(MockExecutor::new(false)));
+        Arc::get_mut(&mut postgres).unwrap().db_type = DatabaseType::PostgreSQL;
+        for (router, engine) in [
+            (proxy, "mysql"),
+            (create_router(postgres), "postgres"),
+            (crate::sqlite::create_router(), "sqlite"),
+        ] {
             let response = router
                 .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
                 .await
@@ -250,8 +263,10 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 response.headers().contains_key(handlers::SETUP_HEADER),
-                advertised
+                engine != "sqlite"
             );
+            assert_eq!(response.headers()[DB_TYPE_HEADER], engine);
+            assert_eq!(to_bytes(response.into_body(), 2).await.unwrap(), "ok");
         }
     }
 
