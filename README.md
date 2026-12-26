@@ -78,9 +78,10 @@ Client libraries handle daemon management, session lifecycle, and test hooks:
 
 | Language | Package |
 |----------|---------|
+| Go | [rewindly-go](https://github.com/rewindly-dev/rewindly-go) |
+| JavaScript / TypeScript | [@rewindly/client](https://github.com/rewindly-dev/rewindly-js) |
 | Ruby | [rewindly-ruby](https://github.com/rewindly-dev/rewindly-ruby) |
 | Ruby on Rails | [rewindly-rails](https://github.com/rewindly-dev/rewindly-ruby/tree/main/rails) |
-| Go | [rewindly-go](https://github.com/rewindly-dev/rewindly-go) |
 
 ## HTTP API
 
@@ -143,7 +144,7 @@ rewindlyd --db-type <mysql|postgres|sqlite> [OPTIONS]
 - **Ordinary cleanup deletes all rows (MySQL/PostgreSQL)** — Seeded tables must opt into cached cleanup; restoring updated or deleted baseline rows additionally requires an integration-level full-row snapshot (SQLite restores the entire database file from its baseline snapshot)
 - **Writes are only tracked during tests (MySQL/PostgreSQL)** — Writes after `POST /test/end` (e.g., from background jobs) will not be cleaned up
 - **Must end each test before starting the next** — Skipping `POST /test/end` causes the next `POST /test` to fail; always clean up in your teardown
-- **PostgreSQL constraint fallback may require table ownership** — Trigger-free cleanup is preferred, but cyclic or violated foreign-key constraints can fall back to scoped `ALTER TABLE ... DISABLE TRIGGER ALL`
+- **PostgreSQL cleanup may require superuser privileges** — For foreign-key cycles or violations, cleanup can fall back to `ALTER TABLE ... DISABLE TRIGGER ALL` on affected tables. [Disabling internal constraint triggers](https://www.postgresql.org/docs/current/sql-altertable.html) requires superuser privileges even for the table owner.
 
 ## Development
 
