@@ -34,6 +34,7 @@ jobs:
 
   build:
     needs: check-version
+    environment: release
     strategy:
       matrix:
         include:
