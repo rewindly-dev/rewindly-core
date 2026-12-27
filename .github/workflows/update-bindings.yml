@@ -1,0 +1,74 @@
+name: update-bindings
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published core release tag (e.g. v0.1.2)
+        required: true
+        type: string
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  manifest:
+    if: >-
+      github.repository == 'rewindly-dev/rewindly-core' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'release' &&
+        github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-24.04
+    outputs:
+      manifest: ${{ steps.pins.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Hash published binaries
+        id: pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+[-+a-zA-Z0-9.]*$ ]]
+          stable=$(gh release view "$TAG" --json isDraft,isPrerelease --jq '(.isDraft or .isPrerelease) | not')
+          if [[ "$stable" != true ]]; then
+            echo "Skipping draft or prerelease $TAG"
+            exit 0
+          fi
+          gh release download "$TAG" --pattern 'rewindlyd-*' --dir "$RUNNER_TEMP/assets"
+          python3 .github/scripts/update-client.py manifest "$TAG" "$RUNNER_TEMP/assets" >> "$GITHUB_OUTPUT"
+
+  update-bindings:
+    needs: manifest
+    if: needs.manifest.outputs.manifest != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [rewindly-go, rewindly-js, rewindly-ruby]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/create-github-app-token@v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.REWINDLY_RELEASE_CLIENT_ID }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ matrix.client }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open client update PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          MANIFEST: ${{ needs.manifest.outputs.manifest }}
+        run: python3 .github/scripts/update-client.py update "${{ matrix.client }}" "$MANIFEST"

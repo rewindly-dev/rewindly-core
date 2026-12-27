@@ -179,6 +179,35 @@ and call setup. Check the baseline row count in the daemon log. Repeat
 with a separate alias defined only in `/etc/hosts`. A health check alone
 does not exercise the database resolver.
 
+## Client release updates
+
+After [Release](../.github/workflows/release.yml) succeeds, the
+[update-bindings workflow](../.github/workflows/update-bindings.yml) runs
+on `main`. It skips drafts and prereleases, hashes all three published
+binaries once and opens pull requests updating `rewindly-core.json` in
+the Go, JavaScript and Ruby repositories. Review the hashes and client CI
+before merging.
+
+The `rewindly-release` GitHub App authenticates via OIDC using the
+`REWINDLY_RELEASE_CLIENT_ID` Actions variable. Its `update-bindings`
+policy trusts `.github/workflows/update-bindings.yml` on `main` in
+`rewindly-dev/rewindly-core` for `workflow_run` and `workflow_dispatch`.
+Each PR job requests Contents and Pull requests write access for one client.
+
+If you promote an existing prerelease to a stable release, run
+`update-bindings` manually. The promotion does not trigger the
+`published` event again, so the skipped client updates do not run
+automatically. Use the published stable tag (`vX.Y.Z`) in place of
+`v0.1.1`. You can also use this command to retry without rebuilding.
+
+```sh
+gh workflow run update-bindings.yml --ref main -f tag=v0.1.1
+```
+
+If a client update fails, re-run the failed job. It can resume after branch
+or commit creation. It skips a version already pinned or superseded on
+`main` and respects existing pull requests, including closed ones.
+
 ## Benchmarks
 
 The [MySQL](mysql-benchmark.md) and [PostgreSQL](postgres-benchmark.md)
