@@ -59,7 +59,7 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
-  test:
+  coverage:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -153,12 +153,12 @@ jobs:
           version: v0.83.5
 
   test-mysql:
-    needs: test
+    needs: coverage
     runs-on: ubuntu-24.04
 
     strategy:
       matrix:
-        mysql: ["8.0", "8.4", "9.7"]
+        mysql: ["8.0", "8.4", "9.7", "26.10"]
 
     services:
       mysql:
@@ -223,12 +223,12 @@ jobs:
           runn run runbooks/common/*.yml runbooks/mysql/*.yml --verbose
 
   test-postgres:
-    needs: test
+    needs: coverage
     runs-on: ubuntu-24.04
 
     strategy:
       matrix:
-        postgres: ["14", "16", "18"]
+        postgres: ["14", "15", "16", "17", "18", "19"]
 
     services:
       postgres:
@@ -305,3 +305,17 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
       - name: Run SQLite integration tests
         run: cargo test --locked --test sqlite_integration
+
+  # Keep the required check stable across database matrix changes.
+  test:
+    name: test
+    if: always()
+    needs: [coverage, test-mysql, test-postgres]
+    runs-on: ubuntu-slim
+    permissions: {}
+    steps:
+      - name: Require every database job to succeed
+        run: |
+          test "${{ needs.coverage.result }}" = success
+          test "${{ needs.test-mysql.result }}" = success
+          test "${{ needs.test-postgres.result }}" = success

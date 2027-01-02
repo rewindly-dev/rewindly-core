@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Expanded database integration tests to MySQL 26.10 and PostgreSQL 15, 17
+  and 19. CI now covers MySQL 8.0, 8.4, 9.7 and 26.10 and PostgreSQL 14
+  through 19.
+- Added checks for rolled-back inserts and cleanup of writes made through
+  separate connections to different tables.
+
 ## 0.1.1 (2026-12-26)
 
 ### Added
