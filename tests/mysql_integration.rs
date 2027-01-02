@@ -84,6 +84,17 @@ async fn count_rows(conn: &mut mysql_async::Conn) -> mysql_async::Result<u64> {
     Ok(count.unwrap_or(0))
 }
 
+async fn assert_writer_rows(conn: &mut mysql_async::Conn, expected: u64) {
+    use mysql_async::prelude::*;
+
+    assert_eq!(count_rows(conn).await.unwrap(), expected);
+    let second: Option<u64> = conn
+        .query_first("SELECT COUNT(*) FROM rewindly_second_writer")
+        .await
+        .unwrap();
+    assert_eq!(second, Some(expected));
+}
+
 struct TestServer {
     http_port: u16,
     _handle: tokio::task::JoinHandle<()>,
@@ -1275,6 +1286,14 @@ async fn test_multiple_proxy_connections_share_tracking_and_cleanup() {
     let direct_pool = mysql_async::Pool::new(direct_url.as_str());
     let mut direct_conn = direct_pool.get_conn().await.unwrap();
     setup_test_table(&mut direct_conn).await.unwrap();
+    direct_conn
+        .query_drop("DROP TABLE IF EXISTS rewindly_second_writer")
+        .await
+        .unwrap();
+    direct_conn
+        .query_drop("CREATE TABLE rewindly_second_writer (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
 
     server
         .create_session(proxy_port, mysql_upstream_port)
@@ -1302,14 +1321,19 @@ async fn test_multiple_proxy_connections_share_tracking_and_cleanup() {
 
     let (first_result, second_result) = tokio::join!(
         first.query_drop("INSERT INTO test_users (name) VALUES ('first')"),
-        second.query_drop("INSERT INTO test_users (name) VALUES ('second')")
+        second.query_drop("INSERT INTO rewindly_second_writer VALUES (2)")
     );
     first_result.unwrap();
     second_result.unwrap();
-    assert_eq!(count_rows(&mut direct_conn).await.unwrap(), 2);
+    assert_writer_rows(&mut direct_conn, 1).await;
 
     server.end_test(proxy_port).await.unwrap();
-    assert_eq!(count_rows(&mut direct_conn).await.unwrap(), 0);
+    assert_writer_rows(&mut direct_conn, 0).await;
+
+    direct_conn
+        .query_drop("DROP TABLE rewindly_second_writer")
+        .await
+        .unwrap();
 
     drop(first);
     drop(second);
@@ -1382,6 +1406,31 @@ async fn test_commit_and_rollback_use_real_database_transactions() {
 
     assert_eq!(count_rows(&mut direct).await.unwrap(), 1);
     server.end_test(proxy_port).await.unwrap();
+    assert_eq!(count_rows(&mut direct).await.unwrap(), 0);
+
+    server
+        .start_test(proxy_port, "rollback only")
+        .await
+        .unwrap();
+    let mut rolled_back = proxy
+        .start_transaction(mysql_async::TxOpts::default())
+        .await
+        .unwrap();
+    rolled_back
+        .query_drop("INSERT INTO test_users (name) VALUES ('rolled back')")
+        .await
+        .unwrap();
+    let count: Option<u64> = rolled_back
+        .query_first("SELECT COUNT(*) FROM test_users")
+        .await
+        .unwrap();
+    assert_eq!(count, Some(1));
+    rolled_back.rollback().await.unwrap();
+
+    assert_eq!(count_rows(&mut direct).await.unwrap(), 0);
+    let response = server.end_test_response(proxy_port).await.unwrap();
+    assert_eq!(response["restore_tables"], serde_json::json!([]));
+    assert_eq!(response["restore_all_dependents"], false);
     assert_eq!(count_rows(&mut direct).await.unwrap(), 0);
 
     drop(proxy);

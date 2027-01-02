@@ -73,6 +73,15 @@ async fn count_rows(client: &tokio_postgres::Client) -> Result<i64, tokio_postgr
     Ok(row.get(0))
 }
 
+async fn assert_writer_rows(client: &tokio_postgres::Client, expected: i64) {
+    assert_eq!(count_rows(client).await.unwrap(), expected);
+    let second = client
+        .query_one("SELECT COUNT(*) FROM rewindly_second_writer", &[])
+        .await
+        .unwrap();
+    assert_eq!(second.get::<_, i64>(0), expected);
+}
+
 struct TestServer {
     http_port: u16,
     _handle: tokio::task::JoinHandle<()>,
@@ -2263,6 +2272,14 @@ async fn test_multiple_proxy_connections_share_tracking_and_cleanup() {
         .await
         .unwrap();
     setup_test_table(&direct_client).await.unwrap();
+    direct_client
+        .batch_execute("DROP TABLE IF EXISTS rewindly_second_writer")
+        .await
+        .unwrap();
+    direct_client
+        .batch_execute("CREATE TABLE rewindly_second_writer (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
 
     server
         .create_session(proxy_port, postgres_upstream_port)
@@ -2284,14 +2301,19 @@ async fn test_multiple_proxy_connections_share_tracking_and_cleanup() {
 
     let (first_result, second_result) = tokio::join!(
         first.execute("INSERT INTO test_users (name) VALUES ('first')", &[]),
-        second.execute("INSERT INTO test_users (name) VALUES ('second')", &[])
+        second.execute("INSERT INTO rewindly_second_writer VALUES (2)", &[])
     );
     first_result.unwrap();
     second_result.unwrap();
-    assert_eq!(count_rows(&direct_client).await.unwrap(), 2);
+    assert_writer_rows(&direct_client, 1).await;
 
     server.end_test(proxy_port).await.unwrap();
-    assert_eq!(count_rows(&direct_client).await.unwrap(), 0);
+    assert_writer_rows(&direct_client, 0).await;
+
+    direct_client
+        .batch_execute("DROP TABLE rewindly_second_writer")
+        .await
+        .unwrap();
 
     drop(first);
     drop(second);
@@ -2340,6 +2362,28 @@ async fn test_commit_and_rollback_use_real_database_transactions() {
 
     assert_eq!(count_rows(&direct).await.unwrap(), 1);
     server.end_test(proxy_port).await.unwrap();
+    assert_eq!(count_rows(&direct).await.unwrap(), 0);
+
+    server
+        .start_test(proxy_port, "rollback only")
+        .await
+        .unwrap();
+    let rolled_back = proxy.transaction().await.unwrap();
+    rolled_back
+        .execute("INSERT INTO test_users (name) VALUES ('rolled back')", &[])
+        .await
+        .unwrap();
+    let row = rolled_back
+        .query_one("SELECT COUNT(*) FROM test_users", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+    rolled_back.rollback().await.unwrap();
+
+    assert_eq!(count_rows(&direct).await.unwrap(), 0);
+    let response = server.end_test_response(proxy_port).await.unwrap();
+    assert_eq!(response["restore_tables"], serde_json::json!([]));
+    assert_eq!(response["restore_all_dependents"], false);
     assert_eq!(count_rows(&direct).await.unwrap(), 0);
     server.delete_session(proxy_port).await.unwrap();
 }

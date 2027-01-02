@@ -85,20 +85,41 @@ minimal reproduction in the owning layer.
 
 ## Shared restoration scenarios
 
-Every integration that promises mutable baseline restoration should cover the
-same observable scenarios, even though implementation code is not shared:
+Run the applicable scenarios against real drivers and a disposable database
+for each supported engine. SQL client CI targets MySQL 8.4 and 9.7 LTS,
+MySQL 26.10 Innovation and PostgreSQL 15 through 19. Pair engines to cover
+each version on the reference runtime. Update the matrix at GA and EOL,
+replacing superseded Innovation releases. Core also exercises MySQL 8.0 and
+PostgreSQL 14 for compatibility.
+
+Use an independent connection directly to the upstream database to check
+committed values before test end and the baseline after cleanup and adapter
+restoration. Keep this observer outside any long-lived transaction. For
+SQLite, close observers before restoration and reopen the file afterward.
+Full-row restoration applies to adapters that provide it and to SQLite.
 
 1. A row inserted and committed during a test is absent afterward.
-2. A row inserted and rolled back does not leak and does not break cleanup.
+2. Give a rolled-back insert its own test boundary. Verify the insert on
+   the writer before rollback, no new row before or after cleanup, and no
+   request for fixture restoration. Core tracks attempted writes
+   conservatively, so an empty DELETE can still run. Skipping that SQL
+   requires proof that no connection committed a write to the table.
 3. A baseline row updated during a test has its original values afterward.
 4. A baseline row deleted during a test exists with its original values
    afterward.
 5. Writes from multiple connections in one test share the same lifecycle.
+   Give each SQL writer a distinct table. Check both tables directly before
+   and after cleanup so tracking one connection cannot mask a missed write.
 6. Dependent rows are restored in a valid order, with a safe cycle fallback.
 7. Setup and teardown callbacks that write to the database are inside the test
    boundary.
 8. Two process workers use independent databases, sessions, and proxy ports.
+   End one worker while the other is still testing and verify that the
+   second worker retains its own committed data until its cleanup.
 9. The database state after the suite matches its captured baseline.
+10. After a committed write, raise an exception or panic in the test body.
+    Verify that the failure propagates and the normal teardown restores the
+    baseline before the next test.
 
 Core verifies observation, cleanup, and the restoration metadata for these
 scenarios. A data adapter verifies the full-row restoration step. This split
