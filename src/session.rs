@@ -526,6 +526,8 @@ pub fn create_session_manager() -> SharedSessionManager {
 
 #[cfg(test)]
 mod tests {
+    mod model;
+
     use super::*;
 
     fn create_test_session(manager: &SessionManager, port: u16) {

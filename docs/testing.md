@@ -31,6 +31,14 @@ code with the expected ownership rules at slot lock boundaries. It starts
 each lease in the restoration phase and uses a mock proxy task. Keep the
 socket and lifecycle tests for connection draining and work inside the lock.
 
+The [session model](../src/session/tests/model.rs) checks two connected,
+configured sessions at manager call boundaries. It compares start, write,
+end, retry and cleanup success with independent state transitions, including
+retention of dirty tables and restore flags while cleanup is pending. Run
+`cargo test --locked --lib check_session_isolation -- --nocapture`. It models
+one dirty table per session and attempts a write to a different table while
+cleanup is pending. Real DB tests cover wire behavior and SQL effects.
+
 CI checks cyclomatic complexity for Rust functions in `src`, `tests`,
 `examples`, and `build.rs`. To run the same check locally:
 
